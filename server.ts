@@ -26,6 +26,8 @@ const PLAYER_ID_REGEX = /^\d{5,15}$/;
 const AI_STUDIO_CHROMIUM =
   '/ms-playwright/chrome-headless-shell-linux64/chrome-headless-shell';
 const STORAGE_STATE_PATH = path.join(__dirname, '.midasbuy_storage_state.json');
+const DEBUG_DIR = path.join(__dirname, 'data', 'debug');
+const LATEST_DEBUG_PNG = path.join(DEBUG_DIR, 'latest_error.png');
 
 const TARGET_URL = 'https://www.midasbuy.com/midasbuy/pk/buy/pubgm';
 
@@ -113,6 +115,23 @@ async function saveCleanStorageState(context: any): Promise<void> {
   }
 }
 
+async function captureDebugScreenshot(page: any, stage: string): Promise<void> {
+  if (!page) return;
+  try {
+    await fs.mkdir(DEBUG_DIR, {recursive: true});
+    const safeStage = stage.replace(/[^a-zA-Z0-9_-]+/g, '_') || 'error';
+    const ts = new Date().toISOString().replace(/[:.]/g, '-');
+    const timestampedPath = path.join(DEBUG_DIR, `error_${ts}_${safeStage}.png`);
+    const buf = await page
+      .screenshot({fullPage: true, timeout: 6000})
+      .catch(() => page.screenshot({fullPage: false, timeout: 4000}));
+    await fs.writeFile(timestampedPath, buf);
+    await fs.writeFile(LATEST_DEBUG_PNG, buf);
+  } catch {
+    // never mask the original lookup error
+  }
+}
+
 async function lookupLiveMidasbuy(
   playerId: string
 ): Promise<{httpStatus: number; payload: {status: 'success'; nickname: string} | {status: 'error'; message: string}}> {
@@ -129,6 +148,7 @@ async function lookupLiveMidasbuy(
 
   let context: any = null;
   let page: any = null;
+  let stage = 'init';
 
   try {
     const browser = await getBrowser();
@@ -155,15 +175,28 @@ async function lookupLiveMidasbuy(
     });
 
     page = await context.newPage();
-    await page.route('**/*.{png,jpg,jpeg,gif,webp,woff2,mp4}', (route: any) =>
-      route.abort()
-    );
+    await page.route('**/*.{mp4,webm}', (route: any) => route.abort());
 
+    stage = 'navigate';
     await page.goto(TARGET_URL, {
       waitUntil: 'commit',
       timeout: 25000,
     });
 
+    const initialTitle = await page.title().catch(() => '');
+    if (initialTitle.toLowerCase().includes('access restricted')) {
+      stage = 'access_restricted';
+      await captureDebugScreenshot(page, stage);
+      return {
+        httpStatus: 422,
+        payload: {
+          status: 'error',
+          message: "Midasbuy returned 'Access Restricted' for this server IP.",
+        },
+      };
+    }
+
+    stage = 'wait_entry_trigger';
     const entrySelector =
       '[data-id="player_id_entry_outside"], [class*="MidasbuyUI-user_tab_box_"]';
     await page.waitForSelector(entrySelector, {
@@ -171,41 +204,38 @@ async function lookupLiveMidasbuy(
       timeout: 20000,
     });
 
-    const cookieBtn = page.getByText('Accept All Optional Cookies').first();
-    try {
-      await cookieBtn.waitFor({state: 'visible', timeout: 3500});
-      await cookieBtn.click();
-      await page
-        .locator('[class*="MidasbuyUI-pop_bg_"]')
-        .first()
-        .waitFor({state: 'hidden', timeout: 4000})
-        .catch(() => {});
-    } catch {
-      // Cookie banner did not appear (already accepted in storageState)
+    const overlaySelectors = [
+      '[class*="close_button-"]:visible',
+      '[data-component-id="pat_face_pop"] [aria-label="Close"]:visible',
+      '[class*="MidasbuyUI-close_btn_"]:visible',
+      'text=Accept All Optional Cookies',
+    ];
+    for (let i = 0; i < 4; i++) {
+      let closedAny = false;
+      for (const sel of overlaySelectors) {
+        const loc = page.locator(sel).first();
+        if (await loc.isVisible({timeout: 700}).catch(() => false)) {
+          await loc.click().catch(() => {});
+          closedAny = true;
+        }
+      }
+      if (!closedAny) break;
     }
 
-    const promoCloseBtn = page
-      .locator('[data-component-id="pat_face_pop"] [aria-label="Close"], [class*="MidasbuyUI-close_btn_"]:visible')
-      .first();
-    if (await promoCloseBtn.isVisible({timeout: 2500}).catch(() => false)) {
-      await promoCloseBtn.click().catch(() => {});
-      await page
-        .locator('[class*="MidasbuyUI-pop_bg_"]')
-        .first()
-        .waitFor({state: 'hidden', timeout: 3000})
-        .catch(() => {});
-    }
-
+    stage = 'click_entry_trigger';
     await page.locator('[data-id="player_id_entry_outside"]').first().click();
 
+    stage = 'wait_iframe_input';
     const sdkFrame = page.frameLocator('iframe[src*="playerid_enter"]');
     const idInput = sdkFrame.locator('input[placeholder*="Player ID" i], input:not([type="hidden"])').first();
     await idInput.waitFor({state: 'visible', timeout: 12000});
     await idInput.fill('');
     await idInput.type(cleaned, {delay: 25});
 
+    stage = 'click_ok';
     await sdkFrame.getByText('OK', {exact: true}).first().click();
 
+    stage = 'wait_dom_result';
     const nicknameLocator = page.locator('[class*="MidasbuyUI-name_"]').first();
     const errorLocator = sdkFrame
       .locator('text=/Invalid Game ID|Invalid|failed|error/i')
@@ -221,6 +251,7 @@ async function lookupLiveMidasbuy(
     ]);
 
     if (outcome === 'error') {
+      await captureDebugScreenshot(page, 'sdk_error_response');
       const errText = (await errorLocator.innerText().catch(() => '')).trim();
       return {
         httpStatus: 422,
@@ -233,6 +264,7 @@ async function lookupLiveMidasbuy(
 
     const nickname = (await nicknameLocator.innerText()).trim();
     if (!nickname) {
+      await captureDebugScreenshot(page, 'empty_nickname');
       return {
         httpStatus: 422,
         payload: {
@@ -252,6 +284,7 @@ async function lookupLiveMidasbuy(
       },
     };
   } catch (err) {
+    await captureDebugScreenshot(page, stage);
     const message =
       err instanceof Error ? err.message : 'Browser lookup failed.';
     return {
@@ -307,6 +340,16 @@ async function startServer() {
     return handleLookup(req, res);
   });
   app.post('/api/v1/player/lookup', handleLookup);
+  app.get('/debug/latest.png', (_req, res) => {
+    if (!fsSync.existsSync(LATEST_DEBUG_PNG)) {
+      res.status(404).json({
+        status: 'error',
+        message: 'No error debug screenshot captured yet.',
+      });
+      return;
+    }
+    res.sendFile(LATEST_DEBUG_PNG);
+  });
 
   if (process.env.NODE_ENV === 'production') {
     const distDir = path.join(__dirname, 'dist');

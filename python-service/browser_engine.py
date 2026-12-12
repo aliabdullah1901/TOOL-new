@@ -1,9 +1,10 @@
 import asyncio
+from datetime import datetime, timezone
 import json
 import logging
 from pathlib import Path
+import re
 from typing import Optional
-from urllib.parse import unquote, urlparse
 
 from playwright.async_api import (
     Browser,
@@ -14,7 +15,7 @@ from playwright.async_api import (
     TimeoutError as PlaywrightTimeoutError,
     async_playwright,
 )
-from playwright_stealth import stealth_async
+from playwright_stealth import StealthConfig, stealth_async
 
 from config import Settings
 
@@ -75,36 +76,18 @@ class MidasbuyBrowserEngine:
             f"--window-size={self.settings.VIEWPORT_WIDTH},{self.settings.VIEWPORT_HEIGHT}",
         ]
 
-        proxy_config = None
-        if self.settings.PROXY_SERVER:
-            parsed = urlparse(self.settings.PROXY_SERVER.strip())
-            if parsed.scheme and parsed.hostname:
-                port_part = f":{parsed.port}" if parsed.port else ""
-                proxy_config = {"server": f"{parsed.scheme}://{parsed.hostname}{port_part}"}
-                username = self.settings.PROXY_USERNAME or (
-                    unquote(parsed.username) if parsed.username else None
-                )
-                password = self.settings.PROXY_PASSWORD or (
-                    unquote(parsed.password) if parsed.password else None
-                )
-                if username and password:
-                    proxy_config["username"] = username
-                    proxy_config["password"] = password
-            else:
-                proxy_config = {"server": self.settings.PROXY_SERVER.strip()}
-                if self.settings.PROXY_USERNAME and self.settings.PROXY_PASSWORD:
-                    proxy_config["username"] = self.settings.PROXY_USERNAME
-                    proxy_config["password"] = self.settings.PROXY_PASSWORD
-
         self._browser = await self._playwright.chromium.launch(
             headless=self.settings.HEADLESS,
             channel=self.settings.CHROMIUM_CHANNEL,
             args=launch_args,
-            proxy=proxy_config,
         )
 
         self.settings.STORAGE_STATE_PATH.parent.mkdir(parents=True, exist_ok=True)
-        logger.info("Playwright Chromium browser engine started.")
+        self.settings.DEBUG_DIR.mkdir(parents=True, exist_ok=True)
+        logger.info(
+            "Playwright Chromium browser engine started (headless=%s).",
+            self.settings.HEADLESS,
+        )
 
     async def stop(self) -> None:
         """Gracefully close browser and Playwright on shutdown."""
@@ -158,10 +141,6 @@ class MidasbuyBrowserEngine:
             is_mobile=False,
             extra_http_headers={
                 "Accept-Language": "en-PK,en-US;q=0.9,en;q=0.8",
-                "sec-ch-ua": '"Google Chrome";v="131", "Chromium";v="131", "Not_A Brand";v="24"',
-                "sec-ch-ua-mobile": "?0",
-                "sec-ch-ua-platform": '"Windows"',
-                "Upgrade-Insecure-Requests": "1",
             },
         )
 
@@ -185,48 +164,80 @@ class MidasbuyBrowserEngine:
                 json.dumps(sanitized), encoding="utf-8"
             )
 
-    async def _dismiss_cookie_banner(self, page: Page) -> None:
-        try:
-            cookie_btn = page.locator(self.COOKIE_ACCEPT_SELECTOR).first
-            await cookie_btn.wait_for(state="visible", timeout=3500)
-            await cookie_btn.click()
-            await page.locator('[class*="MidasbuyUI-pop_bg_"]').first.wait_for(
-                state="hidden", timeout=4000
-            )
-        except PlaywrightTimeoutError:
-            pass
-        except Exception:
-            pass
-
-        promo_close = page.locator(
-            '[data-component-id="pat_face_pop"] [aria-label="Close"], [class*="MidasbuyUI-close_btn_"]:visible'
-        ).first
-        try:
-            await promo_close.wait_for(state="visible", timeout=2500)
-            await promo_close.click()
-            await page.locator('[class*="MidasbuyUI-pop_bg_"]').first.wait_for(
-                state="hidden", timeout=3000
-            )
-        except PlaywrightTimeoutError:
-            pass
-        except Exception:
-            pass
+    async def _dismiss_overlays(self, page: Page) -> None:
+        overlay_selectors = (
+            '[class*="close_button-"]:visible',
+            '[data-component-id="pat_face_pop"] [aria-label="Close"]:visible',
+            '[class*="MidasbuyUI-close_btn_"]:visible',
+            self.COOKIE_ACCEPT_SELECTOR,
+        )
+        for _ in range(4):
+            closed_any = False
+            for selector in overlay_selectors:
+                try:
+                    loc = page.locator(selector).first
+                    if await loc.is_visible(timeout=700):
+                        await loc.click()
+                        closed_any = True
+                except PlaywrightTimeoutError:
+                    pass
+                except Exception:
+                    pass
+            if not closed_any:
+                break
 
     async def _handle_route(self, route: Route) -> None:
         url = route.request.url.lower()
         if any(domain in url for domain in self.BLOCKED_TRACKER_DOMAINS):
             await route.abort()
             return
-        if route.request.resource_type in ("image", "media", "font"):
+        if route.request.resource_type == "media":
             await route.abort()
             return
         await route.continue_()
+
+    async def _capture_debug_screenshot(self, page: Page, stage: str) -> Optional[Path]:
+        """Save a timestamped debug PNG plus latest_error.png on any lookup failure."""
+        try:
+            self.settings.DEBUG_DIR.mkdir(parents=True, exist_ok=True)
+            timestamp = datetime.now(timezone.utc).strftime("%Y%m%d_%H%M%S")
+            safe_stage = re.sub(r"[^a-zA-Z0-9_-]+", "_", stage).strip("_") or "error"
+            timestamped_path = self.settings.DEBUG_DIR / f"error_{timestamp}_{safe_stage}.png"
+            latest_path = self.settings.DEBUG_DIR / "latest_error.png"
+
+            try:
+                png_bytes = await page.screenshot(full_page=True, timeout=7000)
+            except Exception:
+                png_bytes = await page.screenshot(full_page=False, timeout=5000)
+
+            timestamped_path.write_bytes(png_bytes)
+            latest_path.write_bytes(png_bytes)
+
+            # Retain only the 10 most recent timestamped debug PNGs
+            saved_pngs = sorted(
+                self.settings.DEBUG_DIR.glob("error_*.png"),
+                key=lambda p: p.stat().st_mtime,
+                reverse=True,
+            )
+            for stale_file in saved_pngs[10:]:
+                stale_file.unlink(missing_ok=True)
+
+            logger.info(
+                "Captured debug screenshot at stage=%s -> %s (also %s)",
+                stage,
+                timestamped_path,
+                latest_path,
+            )
+            return latest_path
+        except Exception as exc:
+            logger.warning("Failed to capture debug screenshot at stage=%s: %s", stage, exc)
+            return None
 
     async def lookup_player_nickname(self, player_id: str) -> str:
         """
         Execute the live Midasbuy user flow:
         1. Navigate to target URL and wait for player entry trigger
-        2. Dismiss cookie banner if shown, then click Enter Player ID
+        2. Dismiss promo/cookie overlays if shown, then click Enter Player ID
         3. Locate visible input inside common-sdk?id=playerid_enter iframe
         4. Fill player_id and click OK
         5. Dynamically race MidasbuyUI-name_ DOM appearance vs invalid ID error
@@ -238,7 +249,10 @@ class MidasbuyBrowserEngine:
             page.set_default_timeout(self.settings.SELECTOR_TIMEOUT_MS)
             page.set_default_navigation_timeout(self.settings.NAVIGATION_TIMEOUT_MS)
 
-            await stealth_async(page)
+            await stealth_async(
+                page,
+                config=StealthConfig(navigator_languages=False),
+            )
             await page.route("**/*", self._handle_route)
 
             stage = "navigate"
@@ -253,9 +267,9 @@ class MidasbuyBrowserEngine:
                 try:
                     initial_title = await page.title()
                     if "access restricted" in initial_title.lower():
+                        stage = "access_restricted"
                         raise LookupFailedError(
-                            "Midasbuy returned 'Access Restricted' for this server IP. "
-                            "Configure PROXY_SERVER (residential/PK proxy) in environment variables."
+                            "Midasbuy returned 'Access Restricted' for this server IP."
                         )
                 except LookupFailedError:
                     raise
@@ -268,7 +282,7 @@ class MidasbuyBrowserEngine:
                     state="visible",
                     timeout=self.settings.NAVIGATION_TIMEOUT_MS,
                 )
-                await self._dismiss_cookie_banner(page)
+                await self._dismiss_overlays(page)
 
                 stage = "click_entry_trigger"
                 await page.locator(self.PLAYER_ENTRY_TRIGGER).first.click()
@@ -315,6 +329,7 @@ class MidasbuyBrowserEngine:
                 completed = next(iter(done))
                 if completed is error_task:
                     completed.result()
+                    stage = "sdk_error_response"
                     err_text = (await error_locator.inner_text()).strip()
                     raise LookupFailedError(err_text or "Invalid Game ID")
 
@@ -324,6 +339,7 @@ class MidasbuyBrowserEngine:
                 ).strip()
 
                 if not nickname:
+                    stage = "empty_nickname"
                     raise LookupFailedError(
                         "Nickname element rendered empty after confirmation."
                     )
@@ -332,8 +348,10 @@ class MidasbuyBrowserEngine:
                 return nickname
 
             except LookupFailedError:
+                await self._capture_debug_screenshot(page, stage)
                 raise
             except PlaywrightTimeoutError as exc:
+                await self._capture_debug_screenshot(page, stage)
                 page_title = ""
                 try:
                     page_title = await page.title()
@@ -349,6 +367,9 @@ class MidasbuyBrowserEngine:
                     f"Timed out at stage '{stage}' waiting for Midasbuy DOM response"
                     + (f" (page: {page_title})" if page_title else ".")
                 ) from exc
+            except Exception:
+                await self._capture_debug_screenshot(page, stage)
+                raise
             finally:
                 await page.close()
                 await context.close()

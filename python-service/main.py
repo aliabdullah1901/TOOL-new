@@ -1,10 +1,11 @@
 import logging
 from contextlib import asynccontextmanager
+from pathlib import Path
 from typing import Optional
 
 from fastapi import Depends, FastAPI, Header, HTTPException, Query, status
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import JSONResponse
+from fastapi.responses import FileResponse, JSONResponse
 
 from browser_engine import LookupFailedError, MidasbuyBrowserEngine
 from config import Settings, get_settings
@@ -86,6 +87,48 @@ async def _execute_lookup(player_id: str) -> JSONResponse:
 @app.get("/health", tags=["Operations"])
 async def health_check() -> dict[str, str]:
     return {"status": "ok"}
+
+
+@app.get("/debug/latest.png", tags=["Debug"])
+async def get_latest_debug_screenshot():
+    """Return the most recent error screenshot PNG captured by Playwright."""
+    latest_path = settings.DEBUG_DIR / "latest_error.png"
+    if not latest_path.exists():
+        return JSONResponse(
+            status_code=404,
+            content={"status": "error", "message": "No error debug screenshot captured yet."},
+        )
+    return FileResponse(latest_path, media_type="image/png", filename="latest_error.png")
+
+
+@app.get("/debug/screenshots", tags=["Debug"])
+async def list_debug_screenshots() -> dict[str, list[str]]:
+    """List captured error debug PNG filenames sorted newest first."""
+    if not settings.DEBUG_DIR.exists():
+        return {"screenshots": []}
+    files = sorted(
+        (p.name for p in settings.DEBUG_DIR.glob("*.png")),
+        reverse=True,
+    )
+    return {"screenshots": files}
+
+
+@app.get("/debug/screenshots/{filename}", tags=["Debug"])
+async def get_debug_screenshot_by_name(filename: str):
+    """Serve a specific debug PNG screenshot by safe filename."""
+    safe_name = Path(filename).name
+    if safe_name != filename or not safe_name.endswith(".png"):
+        return JSONResponse(
+            status_code=400,
+            content={"status": "error", "message": "Invalid screenshot filename."},
+        )
+    target_path = settings.DEBUG_DIR / safe_name
+    if not target_path.exists():
+        return JSONResponse(
+            status_code=404,
+            content={"status": "error", "message": "Debug screenshot not found."},
+        )
+    return FileResponse(target_path, media_type="image/png", filename=safe_name)
 
 
 @app.get(

@@ -9,6 +9,6 @@ services:
     healthCheckPath: /health
     envVars:
       - key: HEADLESS
-        value: "true"
+        value: "false"
       - key: MAX_CONCURRENT_CONTEXTS
         value: "1"
