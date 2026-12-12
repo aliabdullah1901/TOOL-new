@@ -26,9 +26,7 @@ class MidasbuyWebViewLookup(private val context: Context) {
 
     companion object {
         private const val TARGET_URL =
-            "https://www.midasbuy.com/midasbuy/pk/buy/pubgm" +
-                "?from=self.midasbuy_saas&r_activity_id=Activity_1795059325_LRTXDG" +
-                "#/pages/shop/redeem"
+            "https://www.midasbuy.com/midasbuy/pk/buy/pubgm"
 
         private const val TIMEOUT_MS = 30_000L
     }

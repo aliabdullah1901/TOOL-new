@@ -27,8 +27,7 @@ const AI_STUDIO_CHROMIUM =
   '/ms-playwright/chrome-headless-shell-linux64/chrome-headless-shell';
 const STORAGE_STATE_PATH = path.join(__dirname, '.midasbuy_storage_state.json');
 
-const TARGET_URL =
-  'https://www.midasbuy.com/midasbuy/pk/buy/pubgm?from=self.midasbuy_saas&r_activity_id=Activity_1795059325_LRTXDG#/pages/shop/redeem';
+const TARGET_URL = 'https://www.midasbuy.com/midasbuy/pk/buy/pubgm';
 
 let sharedBrowser: any = null;
 let browserInitPromise: Promise<any> | null = null;
@@ -173,11 +172,31 @@ async function lookupLiveMidasbuy(
     });
 
     const cookieBtn = page.getByText('Accept All Optional Cookies').first();
-    if (await cookieBtn.isVisible({timeout: 1500}).catch(() => false)) {
-      await cookieBtn.click().catch(() => {});
+    try {
+      await cookieBtn.waitFor({state: 'visible', timeout: 3500});
+      await cookieBtn.click();
+      await page
+        .locator('[class*="MidasbuyUI-pop_bg_"]')
+        .first()
+        .waitFor({state: 'hidden', timeout: 4000})
+        .catch(() => {});
+    } catch {
+      // Cookie banner did not appear (already accepted in storageState)
     }
 
-    await page.locator(entrySelector).first().click();
+    const promoCloseBtn = page
+      .locator('[data-component-id="pat_face_pop"] [aria-label="Close"], [class*="MidasbuyUI-close_btn_"]:visible')
+      .first();
+    if (await promoCloseBtn.isVisible({timeout: 2500}).catch(() => false)) {
+      await promoCloseBtn.click().catch(() => {});
+      await page
+        .locator('[class*="MidasbuyUI-pop_bg_"]')
+        .first()
+        .waitFor({state: 'hidden', timeout: 3000})
+        .catch(() => {});
+    }
+
+    await page.locator('[data-id="player_id_entry_outside"]').first().click();
 
     const sdkFrame = page.frameLocator('iframe[src*="playerid_enter"]');
     const idInput = sdkFrame.locator('input[placeholder*="Player ID" i], input:not([type="hidden"])').first();

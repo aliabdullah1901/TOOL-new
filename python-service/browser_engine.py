@@ -173,8 +173,25 @@ class MidasbuyBrowserEngine:
     async def _dismiss_cookie_banner(self, page: Page) -> None:
         try:
             cookie_btn = page.locator(self.COOKIE_ACCEPT_SELECTOR).first
-            if await cookie_btn.is_visible(timeout=2000):
-                await cookie_btn.click()
+            await cookie_btn.wait_for(state="visible", timeout=3500)
+            await cookie_btn.click()
+            await page.locator('[class*="MidasbuyUI-pop_bg_"]').first.wait_for(
+                state="hidden", timeout=4000
+            )
+        except PlaywrightTimeoutError:
+            pass
+        except Exception:
+            pass
+
+        promo_close = page.locator(
+            '[data-component-id="pat_face_pop"] [aria-label="Close"], [class*="MidasbuyUI-close_btn_"]:visible'
+        ).first
+        try:
+            await promo_close.wait_for(state="visible", timeout=2500)
+            await promo_close.click()
+            await page.locator('[class*="MidasbuyUI-pop_bg_"]').first.wait_for(
+                state="hidden", timeout=3000
+            )
         except PlaywrightTimeoutError:
             pass
         except Exception:
@@ -218,6 +235,18 @@ class MidasbuyBrowserEngine:
                     timeout=self.settings.NAVIGATION_TIMEOUT_MS,
                 )
 
+                try:
+                    initial_title = await page.title()
+                    if "access restricted" in initial_title.lower():
+                        raise LookupFailedError(
+                            "Midasbuy returned 'Access Restricted' for this server IP. "
+                            "Configure PROXY_SERVER (residential/PK proxy) in environment variables."
+                        )
+                except LookupFailedError:
+                    raise
+                except Exception:
+                    pass
+
                 stage = "wait_entry_trigger"
                 await page.wait_for_selector(
                     self.PLAYER_ENTRY_TRIGGER,
@@ -227,7 +256,7 @@ class MidasbuyBrowserEngine:
                 await self._dismiss_cookie_banner(page)
 
                 stage = "click_entry_trigger"
-                await page.locator(self.PLAYER_ENTRY_TRIGGER).first.click(force=True)
+                await page.locator(self.PLAYER_ENTRY_TRIGGER).first.click()
 
                 stage = "wait_iframe_input"
                 sdk_frame = page.frame_locator(self.SDK_IFRAME_SELECTOR)

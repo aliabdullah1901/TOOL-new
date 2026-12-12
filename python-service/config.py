@@ -19,11 +19,7 @@ class Settings(BaseSettings):
     APP_PORT: int = 8000
     LOG_LEVEL: str = "INFO"
 
-    TARGET_URL: str = (
-        "https://www.midasbuy.com/midasbuy/pk/buy/pubgm"
-        "?from=self.midasbuy_saas&r_activity_id=Activity_1795059325_LRTXDG"
-        "#/pages/shop/redeem"
-    )
+    TARGET_URL: str = "https://www.midasbuy.com/midasbuy/pk/buy/pubgm"
 
     # Browser & Stealth Configuration
     HEADLESS: bool = True
