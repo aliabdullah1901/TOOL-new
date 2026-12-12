@@ -2,6 +2,7 @@ services:
   - type: web
     name: midasbuy-lookup-api
     runtime: docker
+    region: singapore
     plan: free
     rootDir: python-service
     dockerfilePath: ./Dockerfile
