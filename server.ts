@@ -1,18 +1,24 @@
 import express from 'express';
+import fsSync from 'node:fs';
 import fs from 'node:fs/promises';
 import path from 'node:path';
 import {fileURLToPath} from 'node:url';
 import {createRequire} from 'node:module';
 
 const require = createRequire(import.meta.url);
-const {chromium} = require('/usr/local/share/bun-global/node_modules/playwright-core');
+let chromium: any;
+try {
+  ({chromium} = require('playwright-core'));
+} catch {
+  ({chromium} = require('/usr/local/share/bun-global/node_modules/playwright-core'));
+}
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 
 const PORT = Number(process.env.PORT || 3000);
 const PLAYER_ID_REGEX = /^\d{5,15}$/;
-const CHROMIUM_EXECUTABLE =
+const AI_STUDIO_CHROMIUM =
   '/ms-playwright/chrome-headless-shell-linux64/chrome-headless-shell';
 const STORAGE_STATE_PATH = path.join(__dirname, '.midasbuy_storage_state.json');
 
@@ -28,18 +34,23 @@ async function getBrowser() {
     return sharedBrowser;
   }
   if (!browserInitPromise) {
+    const launchOptions: Record<string, any> = {
+      headless: true,
+      args: [
+        '--disable-blink-features=AutomationControlled',
+        '--no-sandbox',
+        '--disable-dev-shm-usage',
+        '--disable-infobars',
+        '--disable-gpu',
+        '--window-size=1366,768',
+      ],
+    };
+    if (fsSync.existsSync(AI_STUDIO_CHROMIUM)) {
+      launchOptions.executablePath = AI_STUDIO_CHROMIUM;
+    }
+
     browserInitPromise = chromium
-      .launch({
-        executablePath: CHROMIUM_EXECUTABLE,
-        headless: true,
-        args: [
-          '--disable-blink-features=AutomationControlled',
-          '--no-sandbox',
-          '--disable-dev-shm-usage',
-          '--disable-infobars',
-          '--window-size=1366,768',
-        ],
-      })
+      .launch(launchOptions)
       .then((b: any) => {
         sharedBrowser = b;
         browserInitPromise = null;
