@@ -1,0 +1,135 @@
+import logging
+from contextlib import asynccontextmanager
+from typing import Optional
+
+from fastapi import Depends, FastAPI, Header, HTTPException, Query, status
+from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import JSONResponse
+
+from browser_engine import LookupFailedError, MidasbuyBrowserEngine
+from config import Settings, get_settings
+from models import (
+    PlayerLookupError,
+    PlayerLookupRequest,
+    PlayerLookupResponse,
+    PlayerLookupSuccess,
+    validate_player_id_value,
+)
+
+settings = get_settings()
+
+logging.basicConfig(
+    level=getattr(logging, settings.LOG_LEVEL.upper(), logging.INFO),
+    format="%(asctime)s | %(levelname)s | %(name)s | %(message)s",
+)
+logger = logging.getLogger("midasbuy-api")
+
+browser_engine = MidasbuyBrowserEngine(settings)
+
+
+@asynccontextmanager
+async def lifespan(_: FastAPI):
+    await browser_engine.start()
+    try:
+        yield
+    finally:
+        await browser_engine.stop()
+
+
+app = FastAPI(
+    title=settings.APP_NAME,
+    version="1.0.0",
+    description="High-fidelity Playwright Stealth microservice for Midasbuy PUBG Mobile player verification.",
+    lifespan=lifespan,
+)
+
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=settings.ALLOWED_ORIGINS,
+    allow_credentials=True,
+    allow_methods=["GET", "POST", "OPTIONS"],
+    allow_headers=["*"],
+)
+
+
+async def verify_api_key(
+    x_api_key: Optional[str] = Header(default=None, alias="X-API-Key"),
+    cfg: Settings = Depends(get_settings),
+) -> None:
+    if cfg.API_KEY and x_api_key != cfg.API_KEY:
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Invalid or missing X-API-Key header.",
+        )
+
+
+async def _execute_lookup(player_id: str) -> JSONResponse:
+    try:
+        validated_id = validate_player_id_value(player_id)
+    except ValueError as exc:
+        payload = PlayerLookupError(message=str(exc))
+        return JSONResponse(status_code=400, content=payload.model_dump())
+
+    try:
+        nickname = await browser_engine.lookup_player_nickname(validated_id)
+        payload = PlayerLookupSuccess(nickname=nickname)
+        return JSONResponse(status_code=200, content=payload.model_dump())
+    except LookupFailedError as exc:
+        payload = PlayerLookupError(message=str(exc))
+        return JSONResponse(status_code=422, content=payload.model_dump())
+    except Exception as exc:
+        logger.exception("Unhandled error during lookup for player_id=%s", validated_id)
+        payload = PlayerLookupError(message=f"Internal lookup error: {exc}")
+        return JSONResponse(status_code=500, content=payload.model_dump())
+
+
+@app.get("/health", tags=["Operations"])
+async def health_check() -> dict[str, str]:
+    return {"status": "ok"}
+
+
+@app.get(
+    "/api/v1/player/{player_id}",
+    response_model=PlayerLookupResponse,
+    tags=["Player Lookup"],
+    dependencies=[Depends(verify_api_key)],
+)
+async def lookup_player_get_path(player_id: str) -> JSONResponse:
+    """Lookup PUBG Mobile player nickname via path parameter."""
+    return await _execute_lookup(player_id)
+
+
+@app.get(
+    "/api/v1/player",
+    response_model=PlayerLookupResponse,
+    tags=["Player Lookup"],
+    dependencies=[Depends(verify_api_key)],
+)
+async def lookup_player_get_query(
+    player_id: str = Query(..., description="Numeric PUBG Mobile Player ID"),
+) -> JSONResponse:
+    """Lookup PUBG Mobile player nickname via query parameter."""
+    return await _execute_lookup(player_id)
+
+
+@app.post(
+    "/api/v1/player/lookup",
+    response_model=PlayerLookupResponse,
+    tags=["Player Lookup"],
+    dependencies=[Depends(verify_api_key)],
+)
+async def lookup_player_post(body: PlayerLookupRequest) -> JSONResponse:
+    """Lookup PUBG Mobile player nickname via JSON POST body (recommended for Android clients)."""
+    return await _execute_lookup(body.player_id)
+
+
+if __name__ == "__main__":
+    import uvicorn
+
+    uvicorn.run(
+        "main:app",
+        host=settings.APP_HOST,
+        port=settings.APP_PORT,
+        workers=1,  # Keep 1 worker per process so Playwright browser pool stays shared
+        log_level=settings.LOG_LEVEL.lower(),
+    )

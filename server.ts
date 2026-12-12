@@ -1,0 +1,284 @@
+import express from 'express';
+import fs from 'node:fs/promises';
+import path from 'node:path';
+import {fileURLToPath} from 'node:url';
+import {createRequire} from 'node:module';
+
+const require = createRequire(import.meta.url);
+const {chromium} = require('/usr/local/share/bun-global/node_modules/playwright-core');
+
+const __filename = fileURLToPath(import.meta.url);
+const __dirname = path.dirname(__filename);
+
+const PORT = Number(process.env.PORT || 3000);
+const PLAYER_ID_REGEX = /^\d{5,15}$/;
+const CHROMIUM_EXECUTABLE =
+  '/ms-playwright/chrome-headless-shell-linux64/chrome-headless-shell';
+const STORAGE_STATE_PATH = path.join(__dirname, '.midasbuy_storage_state.json');
+
+const TARGET_URL =
+  'https://www.midasbuy.com/midasbuy/pk/buy/pubgm?from=self.midasbuy_saas&r_activity_id=Activity_1795059325_LRTXDG#/pages/shop/redeem';
+
+let sharedBrowser: any = null;
+let browserInitPromise: Promise<any> | null = null;
+let lookupChain: Promise<void> = Promise.resolve();
+
+async function getBrowser() {
+  if (sharedBrowser && sharedBrowser.isConnected()) {
+    return sharedBrowser;
+  }
+  if (!browserInitPromise) {
+    browserInitPromise = chromium
+      .launch({
+        executablePath: CHROMIUM_EXECUTABLE,
+        headless: true,
+        args: [
+          '--disable-blink-features=AutomationControlled',
+          '--no-sandbox',
+          '--disable-dev-shm-usage',
+          '--disable-infobars',
+          '--window-size=1366,768',
+        ],
+      })
+      .then((b: any) => {
+        sharedBrowser = b;
+        browserInitPromise = null;
+        return b;
+      })
+      .catch((err: unknown) => {
+        browserInitPromise = null;
+        throw err;
+      });
+  }
+  return browserInitPromise;
+}
+
+async function loadStorageState(): Promise<any | undefined> {
+  try {
+    const raw = await fs.readFile(STORAGE_STATE_PATH, 'utf-8');
+    const parsed = JSON.parse(raw);
+    if (Array.isArray(parsed?.origins)) {
+      parsed.origins = parsed.origins.map((origin: any) => ({
+        ...origin,
+        localStorage: Array.isArray(origin.localStorage)
+          ? origin.localStorage.filter(
+              (item: {name: string}) =>
+                !item.name.startsWith('loginrecord_') &&
+                item.name !== 'PAGEDOO_USER' &&
+                item.name !== '__RCPreOpenId__'
+            )
+          : [],
+      }));
+    }
+    return parsed;
+  } catch {
+    return undefined;
+  }
+}
+
+async function saveCleanStorageState(context: any): Promise<void> {
+  try {
+    const state = await context.storageState();
+    if (Array.isArray(state?.origins)) {
+      state.origins = state.origins.map((origin: any) => ({
+        ...origin,
+        localStorage: Array.isArray(origin.localStorage)
+          ? origin.localStorage.filter(
+              (item: {name: string}) =>
+                !item.name.startsWith('loginrecord_') &&
+                item.name !== 'PAGEDOO_USER' &&
+                item.name !== '__RCPreOpenId__'
+            )
+          : [],
+      }));
+    }
+    await fs.writeFile(STORAGE_STATE_PATH, JSON.stringify(state), 'utf-8');
+  } catch {
+    // non-fatal
+  }
+}
+
+async function lookupLiveMidasbuy(
+  playerId: string
+): Promise<{httpStatus: number; payload: {status: 'success'; nickname: string} | {status: 'error'; message: string}}> {
+  const cleaned = playerId.trim();
+  if (!PLAYER_ID_REGEX.test(cleaned)) {
+    return {
+      httpStatus: 400,
+      payload: {
+        status: 'error',
+        message: 'player_id must be a numeric PUBG Mobile UID between 5 and 15 digits.',
+      },
+    };
+  }
+
+  const browser = await getBrowser();
+  const storageState = await loadStorageState();
+
+  const context = await browser.newContext({
+    storageState,
+    userAgent:
+      'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36',
+    locale: 'en-PK',
+    timezoneId: 'Asia/Karachi',
+    viewport: {width: 1366, height: 768},
+    extraHTTPHeaders: {
+      'Accept-Language': 'en-PK,en-US;q=0.9,en;q=0.8',
+    },
+  });
+
+  await context.addInitScript(() => {
+    Object.defineProperty(navigator, 'webdriver', {get: () => undefined});
+    Object.defineProperty(navigator, 'languages', {
+      get: () => ['en-PK', 'en-US', 'en'],
+    });
+    Object.defineProperty(navigator, 'hardwareConcurrency', {get: () => 8});
+  });
+
+  const page = await context.newPage();
+
+  try {
+    await page.route('**/*.{png,jpg,jpeg,gif,webp,woff2,mp4}', (route: any) =>
+      route.abort()
+    );
+
+    await page.goto(TARGET_URL, {
+      waitUntil: 'commit',
+      timeout: 25000,
+    });
+
+    const entrySelector =
+      '[data-id="player_id_entry_outside"], [class*="MidasbuyUI-user_tab_box_"]';
+    await page.waitForSelector(entrySelector, {
+      state: 'visible',
+      timeout: 20000,
+    });
+
+    const cookieBtn = page.getByText('Accept All Optional Cookies').first();
+    if (await cookieBtn.isVisible({timeout: 1500}).catch(() => false)) {
+      await cookieBtn.click().catch(() => {});
+    }
+
+    await page.locator(entrySelector).first().click();
+
+    const sdkFrame = page.frameLocator('iframe[src*="playerid_enter"]');
+    const idInput = sdkFrame.locator('input[placeholder*="Player ID" i], input:not([type="hidden"])').first();
+    await idInput.waitFor({state: 'visible', timeout: 12000});
+    await idInput.fill('');
+    await idInput.type(cleaned, {delay: 25});
+
+    await sdkFrame.getByText('OK', {exact: true}).first().click();
+
+    const nicknameLocator = page.locator('[class*="MidasbuyUI-name_"]').first();
+    const errorLocator = sdkFrame
+      .locator('text=/Invalid Game ID|Invalid|failed|error/i')
+      .first();
+
+    const outcome = await Promise.race([
+      nicknameLocator
+        .waitFor({state: 'visible', timeout: 15000})
+        .then(() => 'success' as const),
+      errorLocator
+        .waitFor({state: 'visible', timeout: 15000})
+        .then(() => 'error' as const),
+    ]);
+
+    if (outcome === 'error') {
+      const errText = (await errorLocator.innerText().catch(() => '')).trim();
+      return {
+        httpStatus: 422,
+        payload: {
+          status: 'error',
+          message: errText || 'Invalid Game ID',
+        },
+      };
+    }
+
+    const nickname = (await nicknameLocator.innerText()).trim();
+    if (!nickname) {
+      return {
+        httpStatus: 422,
+        payload: {
+          status: 'error',
+          message: 'Player nickname rendered empty in DOM.',
+        },
+      };
+    }
+
+    await saveCleanStorageState(context);
+
+    return {
+      httpStatus: 200,
+      payload: {
+        status: 'success',
+        nickname,
+      },
+    };
+  } catch (err) {
+    const message =
+      err instanceof Error ? err.message : 'Browser lookup failed.';
+    return {
+      httpStatus: 422,
+      payload: {
+        status: 'error',
+        message,
+      },
+    };
+  } finally {
+    await page.close().catch(() => {});
+    await context.close().catch(() => {});
+  }
+}
+
+function enqueueLookup<T>(fn: () => Promise<T>): Promise<T> {
+  const run = lookupChain.then(fn, fn);
+  lookupChain = run.then(
+    () => undefined,
+    () => undefined
+  );
+  return run;
+}
+
+async function handleLookup(req: express.Request, res: express.Response) {
+  const rawPlayerId =
+    req.method === 'GET'
+      ? String(req.query.player_id ?? '')
+      : String((req.body as {player_id?: unknown})?.player_id ?? '');
+
+  const result = await enqueueLookup(() => lookupLiveMidasbuy(rawPlayerId));
+  res.status(result.httpStatus).json(result.payload);
+}
+
+async function startServer() {
+  const app = express();
+  app.use(express.json());
+
+  app.get('/api/lookup', handleLookup);
+  app.post('/api/lookup', handleLookup);
+  app.get('/api/v1/player/:player_id', (req, res) => {
+    req.query.player_id = req.params.player_id;
+    return handleLookup(req, res);
+  });
+  app.post('/api/v1/player/lookup', handleLookup);
+
+  if (process.env.NODE_ENV === 'production') {
+    const distDir = path.join(__dirname, 'dist');
+    app.use(express.static(distDir));
+    app.get('*', (_req, res) => {
+      res.sendFile(path.join(distDir, 'index.html'));
+    });
+  } else {
+    const {createServer: createViteServer} = await import('vite');
+    const vite = await createViteServer({
+      server: {middlewareMode: true},
+      appType: 'spa',
+    });
+    app.use(vite.middlewares);
+  }
+
+  app.listen(PORT, '0.0.0.0', () => {
+    console.log(`Midasbuy Lookup Server running at http://0.0.0.0:${PORT}`);
+  });
+}
+
+startServer();

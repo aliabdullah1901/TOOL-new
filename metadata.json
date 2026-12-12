@@ -1,0 +1,6 @@
+{
+  "name": "Midasbuy Player Lookup API Workbench",
+  "description": "Production FastAPI + Playwright Stealth microservice and interactive API testbench for PUBG Mobile player ID verification.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
