@@ -3,6 +3,7 @@ import json
 import logging
 from pathlib import Path
 from typing import Optional
+from urllib.parse import unquote, urlparse
 
 from playwright.async_api import (
     Browser,
@@ -76,10 +77,24 @@ class MidasbuyBrowserEngine:
 
         proxy_config = None
         if self.settings.PROXY_SERVER:
-            proxy_config = {"server": self.settings.PROXY_SERVER}
-            if self.settings.PROXY_USERNAME and self.settings.PROXY_PASSWORD:
-                proxy_config["username"] = self.settings.PROXY_USERNAME
-                proxy_config["password"] = self.settings.PROXY_PASSWORD
+            parsed = urlparse(self.settings.PROXY_SERVER.strip())
+            if parsed.scheme and parsed.hostname:
+                port_part = f":{parsed.port}" if parsed.port else ""
+                proxy_config = {"server": f"{parsed.scheme}://{parsed.hostname}{port_part}"}
+                username = self.settings.PROXY_USERNAME or (
+                    unquote(parsed.username) if parsed.username else None
+                )
+                password = self.settings.PROXY_PASSWORD or (
+                    unquote(parsed.password) if parsed.password else None
+                )
+                if username and password:
+                    proxy_config["username"] = username
+                    proxy_config["password"] = password
+            else:
+                proxy_config = {"server": self.settings.PROXY_SERVER.strip()}
+                if self.settings.PROXY_USERNAME and self.settings.PROXY_PASSWORD:
+                    proxy_config["username"] = self.settings.PROXY_USERNAME
+                    proxy_config["password"] = self.settings.PROXY_PASSWORD
 
         self._browser = await self._playwright.chromium.launch(
             headless=self.settings.HEADLESS,
