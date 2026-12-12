@@ -5,6 +5,14 @@ import path from 'node:path';
 import {fileURLToPath} from 'node:url';
 import {createRequire} from 'node:module';
 
+const __filename = fileURLToPath(import.meta.url);
+const __dirname = path.dirname(__filename);
+
+const LOCAL_BROWSERS_DIR = path.join(__dirname, '.ms-playwright');
+if (fsSync.existsSync(LOCAL_BROWSERS_DIR) && !process.env.PLAYWRIGHT_BROWSERS_PATH) {
+  process.env.PLAYWRIGHT_BROWSERS_PATH = LOCAL_BROWSERS_DIR;
+}
+
 const require = createRequire(import.meta.url);
 let chromium: any;
 try {
@@ -12,9 +20,6 @@ try {
 } catch {
   ({chromium} = require('/usr/local/share/bun-global/node_modules/playwright-core'));
 }
-
-const __filename = fileURLToPath(import.meta.url);
-const __dirname = path.dirname(__filename);
 
 const PORT = Number(process.env.PORT || 3000);
 const PLAYER_ID_REGEX = /^\d{5,15}$/;
@@ -123,32 +128,34 @@ async function lookupLiveMidasbuy(
     };
   }
 
-  const browser = await getBrowser();
-  const storageState = await loadStorageState();
-
-  const context = await browser.newContext({
-    storageState,
-    userAgent:
-      'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36',
-    locale: 'en-PK',
-    timezoneId: 'Asia/Karachi',
-    viewport: {width: 1366, height: 768},
-    extraHTTPHeaders: {
-      'Accept-Language': 'en-PK,en-US;q=0.9,en;q=0.8',
-    },
-  });
-
-  await context.addInitScript(() => {
-    Object.defineProperty(navigator, 'webdriver', {get: () => undefined});
-    Object.defineProperty(navigator, 'languages', {
-      get: () => ['en-PK', 'en-US', 'en'],
-    });
-    Object.defineProperty(navigator, 'hardwareConcurrency', {get: () => 8});
-  });
-
-  const page = await context.newPage();
+  let context: any = null;
+  let page: any = null;
 
   try {
+    const browser = await getBrowser();
+    const storageState = await loadStorageState();
+
+    context = await browser.newContext({
+      storageState,
+      userAgent:
+        'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36',
+      locale: 'en-PK',
+      timezoneId: 'Asia/Karachi',
+      viewport: {width: 1366, height: 768},
+      extraHTTPHeaders: {
+        'Accept-Language': 'en-PK,en-US;q=0.9,en;q=0.8',
+      },
+    });
+
+    await context.addInitScript(() => {
+      Object.defineProperty(navigator, 'webdriver', {get: () => undefined});
+      Object.defineProperty(navigator, 'languages', {
+        get: () => ['en-PK', 'en-US', 'en'],
+      });
+      Object.defineProperty(navigator, 'hardwareConcurrency', {get: () => 8});
+    });
+
+    page = await context.newPage();
     await page.route('**/*.{png,jpg,jpeg,gif,webp,woff2,mp4}', (route: any) =>
       route.abort()
     );
@@ -236,8 +243,8 @@ async function lookupLiveMidasbuy(
       },
     };
   } finally {
-    await page.close().catch(() => {});
-    await context.close().catch(() => {});
+    if (page) await page.close().catch(() => {});
+    if (context) await context.close().catch(() => {});
   }
 }
 

@@ -1,0 +1,13 @@
+services:
+  - type: web
+    name: midasbuy-lookup-api
+    runtime: docker
+    plan: free
+    rootDir: python-service
+    dockerfilePath: ./Dockerfile
+    healthCheckPath: /health
+    envVars:
+      - key: HEADLESS
+        value: "true"
+      - key: MAX_CONCURRENT_CONTEXTS
+        value: "1"
