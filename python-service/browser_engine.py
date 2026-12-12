@@ -53,6 +53,10 @@ class MidasbuyBrowserEngine:
             "--no-sandbox",
             "--disable-dev-shm-usage",
             "--disable-infobars",
+            "--disable-gpu",
+            "--disable-extensions",
+            "--disable-background-networking",
+            "--renderer-process-limit=1",
             "--disable-features=IsolateOrigins,site-per-process",
             f"--window-size={self.settings.VIEWPORT_WIDTH},{self.settings.VIEWPORT_HEIGHT}",
         ]
