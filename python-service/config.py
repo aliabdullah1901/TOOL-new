@@ -45,8 +45,8 @@ class Settings(BaseSettings):
     # Session & Concurrency (default 1 keeps memory safe on 512MB free hosts)
     STORAGE_STATE_PATH: Path = Path("./data/midasbuy_storage_state.json")
     MAX_CONCURRENT_CONTEXTS: int = 1
-    NAVIGATION_TIMEOUT_MS: int = 25000
-    SELECTOR_TIMEOUT_MS: int = 15000
+    NAVIGATION_TIMEOUT_MS: int = 45000
+    SELECTOR_TIMEOUT_MS: int = 25000
 
     # Optional Android Microservice Security
     API_KEY: Optional[str] = None

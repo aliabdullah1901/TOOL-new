@@ -9,6 +9,7 @@ from playwright.async_api import (
     BrowserContext,
     Page,
     Playwright,
+    Route,
     TimeoutError as PlaywrightTimeoutError,
     async_playwright,
 )
@@ -30,12 +31,25 @@ class MidasbuyBrowserEngine:
     Midasbuy's Player ID SDK iframe and header DOM.
     """
 
-    COOKIE_ACCEPT_SELECTOR = 'text=Accept All Optional Cookies'
-    PLAYER_ENTRY_TRIGGER = '[data-id="player_id_entry_outside"], [class*="MidasbuyUI-user_tab_box_"]'
+    COOKIE_ACCEPT_SELECTOR = "text=Accept All Optional Cookies"
+    PLAYER_ENTRY_TRIGGER = (
+        '[data-id="player_id_entry_outside"], [class*="MidasbuyUI-user_tab_box_"]'
+    )
     SDK_IFRAME_SELECTOR = 'iframe[src*="playerid_enter"]'
-    SDK_INPUT_SELECTOR = 'input:not([type="hidden"])'
+    SDK_INPUT_SELECTOR = (
+        'input[placeholder*="Player ID" i], input:not([type="hidden"])'
+    )
     NICKNAME_SELECTOR = '[class*="MidasbuyUI-name_"]'
-    PLAYER_ID_BADGE_SELECTOR = '[class*="MidasbuyUI-id_"]'
+
+    BLOCKED_TRACKER_DOMAINS = (
+        "googletagmanager.com",
+        "doubleclick.net",
+        "google-analytics.com",
+        "googlesyndication.com",
+        "facebook.net",
+        "connect.facebook.net",
+        "analytics.tiktok.com",
+    )
 
     def __init__(self, settings: Settings) -> None:
         self.settings = settings
@@ -56,7 +70,6 @@ class MidasbuyBrowserEngine:
             "--disable-gpu",
             "--disable-extensions",
             "--disable-background-networking",
-            "--renderer-process-limit=1",
             "--disable-features=IsolateOrigins,site-per-process",
             f"--window-size={self.settings.VIEWPORT_WIDTH},{self.settings.VIEWPORT_HEIGHT}",
         ]
@@ -160,12 +173,22 @@ class MidasbuyBrowserEngine:
     async def _dismiss_cookie_banner(self, page: Page) -> None:
         try:
             cookie_btn = page.locator(self.COOKIE_ACCEPT_SELECTOR).first
-            if await cookie_btn.is_visible(timeout=2500):
+            if await cookie_btn.is_visible(timeout=2000):
                 await cookie_btn.click()
         except PlaywrightTimeoutError:
             pass
         except Exception:
             pass
+
+    async def _handle_route(self, route: Route) -> None:
+        url = route.request.url.lower()
+        if any(domain in url for domain in self.BLOCKED_TRACKER_DOMAINS):
+            await route.abort()
+            return
+        if route.request.resource_type in ("image", "media", "font"):
+            await route.abort()
+            return
+        await route.continue_()
 
     async def lookup_player_nickname(self, player_id: str) -> str:
         """
@@ -184,13 +207,9 @@ class MidasbuyBrowserEngine:
             page.set_default_navigation_timeout(self.settings.NAVIGATION_TIMEOUT_MS)
 
             await stealth_async(page)
+            await page.route("**/*", self._handle_route)
 
-            # Abort heavy media assets while keeping all scripts/XHR/iframe flows intact
-            await page.route(
-                "**/*.{png,jpg,jpeg,gif,webp,woff2,mp4}",
-                lambda route: route.abort(),
-            )
-
+            stage = "navigate"
             try:
                 logger.info("Navigating to Midasbuy portal for player_id=%s", player_id)
                 await page.goto(
@@ -199,6 +218,7 @@ class MidasbuyBrowserEngine:
                     timeout=self.settings.NAVIGATION_TIMEOUT_MS,
                 )
 
+                stage = "wait_entry_trigger"
                 await page.wait_for_selector(
                     self.PLAYER_ENTRY_TRIGGER,
                     state="visible",
@@ -206,8 +226,10 @@ class MidasbuyBrowserEngine:
                 )
                 await self._dismiss_cookie_banner(page)
 
-                await page.locator(self.PLAYER_ENTRY_TRIGGER).first.click()
+                stage = "click_entry_trigger"
+                await page.locator(self.PLAYER_ENTRY_TRIGGER).first.click(force=True)
 
+                stage = "wait_iframe_input"
                 sdk_frame = page.frame_locator(self.SDK_IFRAME_SELECTOR)
                 id_input = sdk_frame.locator(self.SDK_INPUT_SELECTOR).first
                 await id_input.wait_for(
@@ -215,12 +237,13 @@ class MidasbuyBrowserEngine:
                     timeout=self.settings.SELECTOR_TIMEOUT_MS,
                 )
                 await id_input.fill("")
-                await id_input.type(player_id, delay=30)
+                await id_input.type(player_id, delay=25)
 
+                stage = "click_ok"
                 ok_button = sdk_frame.get_by_text("OK", exact=True).first
                 await ok_button.click()
 
-                # Dynamically race DOM nickname update vs SDK iframe error text
+                stage = "wait_dom_result"
                 nickname_task = asyncio.create_task(
                     page.wait_for_selector(
                         self.NICKNAME_SELECTOR,
@@ -229,7 +252,7 @@ class MidasbuyBrowserEngine:
                     )
                 )
                 error_locator = sdk_frame.locator(
-                    "text=/Invalid Game ID|Invalid|failed|error/i"
+                    "text=/Invalid Game ID|Invalid|failed|error|567/i"
                 ).first
                 error_task = asyncio.create_task(
                     error_locator.wait_for(
@@ -267,8 +290,20 @@ class MidasbuyBrowserEngine:
             except LookupFailedError:
                 raise
             except PlaywrightTimeoutError as exc:
+                page_title = ""
+                try:
+                    page_title = await page.title()
+                except Exception:
+                    pass
+                logger.warning(
+                    "Timeout at stage=%s title=%r url=%s",
+                    stage,
+                    page_title,
+                    page.url,
+                )
                 raise LookupFailedError(
-                    "Timed out waiting for Midasbuy DOM response."
+                    f"Timed out at stage '{stage}' waiting for Midasbuy DOM response"
+                    + (f" (page: {page_title})" if page_title else ".")
                 ) from exc
             finally:
                 await page.close()
