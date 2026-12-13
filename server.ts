@@ -208,22 +208,62 @@ async function lookupLiveMidasbuy(
       '[class*="close_button-"]:visible',
       '[data-component-id="pat_face_pop"] [aria-label="Close"]:visible',
       '[class*="MidasbuyUI-close_btn_"]:visible',
+      '[aria-label="Close"]:visible',
       'text=Accept All Optional Cookies',
     ];
-    for (let i = 0; i < 4; i++) {
-      let closedAny = false;
-      for (const sel of overlaySelectors) {
-        const loc = page.locator(sel).first();
-        if (await loc.isVisible({timeout: 700}).catch(() => false)) {
-          await loc.click().catch(() => {});
-          closedAny = true;
+    const dismissOverlays = async () => {
+      for (let i = 0; i < 5; i++) {
+        let closedAny = false;
+        for (const sel of overlaySelectors) {
+          const loc = page.locator(sel).first();
+          if (await loc.isVisible({timeout: 400}).catch(() => false)) {
+            await loc.click({timeout: 1500}).catch(() => {});
+            closedAny = true;
+          }
         }
+        for (const frame of page.frames()) {
+          if (frame === page.mainFrame()) continue;
+          const url = (frame.url() || '').toLowerCase();
+          if (!url.includes('pagedoo') && !url.includes('/act/')) continue;
+          try {
+            const frameEl = await frame.frameElement();
+            const box = await frameEl.boundingBox();
+            if (!box || box.x < -50 || box.width <= 0 || box.height <= 0) continue;
+            const closeBtn = frame
+              .locator('[class*="close" i]:visible, [aria-label*="close" i]:visible')
+              .first();
+            if (await closeBtn.isVisible({timeout: 350}).catch(() => false)) {
+              await closeBtn.click({timeout: 1500}).catch(() => {});
+              closedAny = true;
+            }
+          } catch {
+            // frame detached or hidden
+          }
+        }
+        if (!closedAny) break;
       }
-      if (!closedAny) break;
-    }
+    };
 
     stage = 'click_entry_trigger';
-    await page.locator('[data-id="player_id_entry_outside"]').first().click();
+    const entryTrigger = page.locator(entrySelector).first();
+    let clicked = false;
+    let lastClickErr: unknown = null;
+    for (let attempt = 0; attempt < 8; attempt++) {
+      await dismissOverlays();
+      try {
+        await entryTrigger.click({timeout: 2500});
+        clicked = true;
+        break;
+      } catch (err) {
+        lastClickErr = err;
+        await page.waitForTimeout(400);
+      }
+    }
+    if (!clicked) {
+      throw lastClickErr instanceof Error
+        ? lastClickErr
+        : new Error('Failed to click Player ID entry trigger due to overlay.');
+    }
 
     stage = 'wait_iframe_input';
     const sdkFrame = page.frameLocator('iframe[src*="playerid_enter"]');

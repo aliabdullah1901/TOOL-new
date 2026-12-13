@@ -169,22 +169,67 @@ class MidasbuyBrowserEngine:
             '[class*="close_button-"]:visible',
             '[data-component-id="pat_face_pop"] [aria-label="Close"]:visible',
             '[class*="MidasbuyUI-close_btn_"]:visible',
+            '[aria-label="Close"]:visible',
             self.COOKIE_ACCEPT_SELECTOR,
         )
-        for _ in range(4):
+        iframe_close_selector = '[class*="close" i]:visible, [aria-label*="close" i]:visible'
+
+        for _ in range(5):
             closed_any = False
             for selector in overlay_selectors:
                 try:
                     loc = page.locator(selector).first
-                    if await loc.is_visible(timeout=700):
-                        await loc.click()
+                    if await loc.is_visible(timeout=400):
+                        await loc.click(timeout=1500)
                         closed_any = True
                 except PlaywrightTimeoutError:
                     pass
                 except Exception:
                     pass
+
+            # Dismiss modals rendered inside open pagedoo activity iframes (e.g. "CONGRATULATIONS")
+            for frame in page.frames:
+                if frame == page.main_frame:
+                    continue
+                frame_url = (frame.url or "").lower()
+                if "pagedoo" not in frame_url and "/act/" not in frame_url:
+                    continue
+                try:
+                    frame_el = await frame.frame_element()
+                    box = await frame_el.bounding_box()
+                    if not box or box["x"] < -50 or box["width"] <= 0 or box["height"] <= 0:
+                        continue
+                    close_btn = frame.locator(iframe_close_selector).first
+                    if await close_btn.is_visible(timeout=350):
+                        await close_btn.click(timeout=1500)
+                        closed_any = True
+                except PlaywrightTimeoutError:
+                    pass
+                except Exception:
+                    pass
+
             if not closed_any:
                 break
+
+    async def _click_entry_with_overlay_retry(self, page: Page) -> None:
+        """Click Player ID entry trigger, dismissing late-mounting promo overlays between retries."""
+        entry_locator = page.locator(self.PLAYER_ENTRY_TRIGGER).first
+        last_exc: Optional[Exception] = None
+        for attempt in range(8):
+            await self._dismiss_overlays(page)
+            try:
+                await entry_locator.click(timeout=2500)
+                return
+            except PlaywrightTimeoutError as exc:
+                last_exc = exc
+                logger.info(
+                    "Entry trigger click intercepted or delayed (attempt %d/8); retrying overlay dismissal.",
+                    attempt + 1,
+                )
+                await asyncio.sleep(0.4)
+        if last_exc:
+            raise last_exc
+        await entry_locator.click(timeout=self.settings.SELECTOR_TIMEOUT_MS)
 
     async def _handle_route(self, route: Route) -> None:
         url = route.request.url.lower()
@@ -282,10 +327,9 @@ class MidasbuyBrowserEngine:
                     state="visible",
                     timeout=self.settings.NAVIGATION_TIMEOUT_MS,
                 )
-                await self._dismiss_overlays(page)
 
                 stage = "click_entry_trigger"
-                await page.locator(self.PLAYER_ENTRY_TRIGGER).first.click()
+                await self._click_entry_with_overlay_retry(page)
 
                 stage = "wait_iframe_input"
                 sdk_frame = page.frame_locator(self.SDK_IFRAME_SELECTOR)
