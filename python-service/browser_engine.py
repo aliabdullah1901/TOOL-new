@@ -19,7 +19,6 @@ from playwright.async_api import (
     TimeoutError as PlaywrightTimeoutError,
     async_playwright,
 )
-from playwright_stealth import StealthConfig, stealth_async
 
 from config import Settings
 
@@ -201,6 +200,70 @@ class MidasbuyBrowserEngine:
         ok = await asyncio.to_thread(self._probe_warp_sync)
         self._warp_cache = (now, ok)
         return ok
+
+    def _probe_single_route_sync(
+        self, route_name: str, proxy_cfg: Optional[dict[str, str]]
+    ) -> dict[str, Any]:
+        result: dict[str, Any] = {"route": route_name}
+        try:
+            if proxy_cfg:
+                server = proxy_cfg["server"]
+                if proxy_cfg.get("username") and proxy_cfg.get("password"):
+                    parsed = urlparse(server)
+                    netloc = f"{proxy_cfg['username']}:{proxy_cfg['password']}@{parsed.hostname}"
+                    if parsed.port:
+                        netloc += f":{parsed.port}"
+                    proxy_url = f"{parsed.scheme}://{netloc}"
+                else:
+                    proxy_url = server
+                opener = urllib.request.build_opener(
+                    urllib.request.ProxyHandler({"http": proxy_url, "https": proxy_url})
+                )
+                result["proxy_host"] = urlparse(server).hostname
+            else:
+                opener = urllib.request.build_opener()
+
+            ip_req = urllib.request.Request(
+                "https://ipv4.webshare.io/",
+                headers={"User-Agent": self.settings.USER_AGENT},
+            )
+            with opener.open(ip_req, timeout=6.0) as resp:
+                result["exit_ip"] = resp.read().decode("utf-8", errors="ignore").strip()
+
+            midas_req = urllib.request.Request(
+                self.settings.TARGET_URL,
+                headers={
+                    "User-Agent": self.settings.USER_AGENT,
+                    "Accept-Language": "en-PK,en-US;q=0.9,en;q=0.8",
+                },
+            )
+            with opener.open(midas_req, timeout=10.0) as resp:
+                html = resp.read(8192).decode("utf-8", errors="ignore")
+                title_match = re.search(r"<title[^>]*>(.*?)</title>", html, re.I | re.S)
+                result["midasbuy_http_status"] = resp.status
+                result["midasbuy_title"] = title_match.group(1).strip() if title_match else ""
+        except Exception as exc:
+            result["error"] = str(exc)
+        return result
+
+    async def probe_routes(self) -> list[dict[str, Any]]:
+        """Safely inspect exit IPs and Midasbuy HTTP reachability across configured routes."""
+        candidates: list[tuple[str, Optional[dict[str, str]]]] = []
+        primary = self._parse_proxy(
+            self.settings.PROXY_SERVER,
+            self.settings.PROXY_USERNAME,
+            self.settings.PROXY_PASSWORD,
+        )
+        if primary:
+            candidates.append(("primary_proxy", primary))
+        warp = self._parse_proxy(self.settings.WARP_PROXY_URL)
+        if self.settings.WARP_ENABLED and warp:
+            candidates.append(("cloudflare_warp", warp))
+        candidates.append(("direct", None))
+
+        return await asyncio.gather(
+            *(asyncio.to_thread(self._probe_single_route_sync, name, cfg) for name, cfg in candidates)
+        )
 
     async def _create_stealth_context(
         self, proxy_config: Optional[dict[str, str]] = None
@@ -411,6 +474,8 @@ class MidasbuyBrowserEngine:
         page.set_default_navigation_timeout(self.settings.NAVIGATION_TIMEOUT_MS)
 
         if self.settings.USE_LEGACY_STEALTH_PLUGIN:
+            from playwright_stealth import StealthConfig, stealth_async
+
             await stealth_async(
                 page,
                 config=StealthConfig(navigator_languages=False),

@@ -99,6 +99,13 @@ async def health_check() -> dict[str, str]:
     return {"status": "ok"}
 
 
+@app.get("/debug/routes", tags=["Debug"])
+async def debug_routes() -> dict[str, object]:
+    """Inspect configured proxy/WARP/direct exit IPs and Midasbuy HTTP status (credentials masked)."""
+    routes = await browser_engine.probe_routes()
+    return {"routes": routes}
+
+
 @app.get("/debug/latest.png", tags=["Debug"])
 async def get_latest_debug_screenshot():
     """Return the most recent error screenshot PNG captured by Playwright."""
