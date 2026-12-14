@@ -198,9 +198,12 @@ async function lookupLiveMidasbuy(
     });
 
     page = await context.newPage();
-    await page.route('**/act/pagedoo/**', (route: any) => route.abort());
     await page.route(
       '**/*.{png,jpg,jpeg,gif,webp,woff,woff2,ttf,mp4,webm}',
+      (route: any) => route.abort()
+    );
+    await page.route(
+      /(\/act\/pagedoo\/|\/payment-sdk|\/balance-verify|\/compliance-sdk|aegis\.min\.js|galileotelemetry)/,
       (route: any) => route.abort()
     );
 

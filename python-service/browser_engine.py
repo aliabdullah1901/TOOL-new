@@ -92,10 +92,13 @@ class MidasbuyBrowserEngine:
             "--disable-infobars",
             "--disable-gpu",
             "--disable-quic",
+            "--disable-extensions",
+            "--disable-background-networking",
+            "--no-first-run",
             "--force-webrtc-ip-handling-policy=disable_non_proxied_udp",
             "--renderer-process-limit=1",
             "--disable-features=IsolateOrigins,site-per-process",
-            "--js-flags=--max-old-space-size=192",
+            "--js-flags=--max-old-space-size=160",
             f"--window-size={self.settings.VIEWPORT_WIDTH},{self.settings.VIEWPORT_HEIGHT}",
         ]
 
@@ -517,14 +520,13 @@ class MidasbuyBrowserEngine:
                 page,
                 config=StealthConfig(navigator_languages=False),
             )
-        await page.route("**/act/pagedoo/**", self._handle_route)
         await page.route(
             "**/*.{png,jpg,jpeg,gif,webp,woff,woff2,ttf,mp4,webm}",
             self._handle_route,
         )
         await page.route(
             re.compile(
-                r"googletagmanager\.com|doubleclick\.net|google-analytics\.com|googlesyndication\.com|facebook\.net|tiktok\.com"
+                r"(/act/pagedoo/|/payment-sdk|/balance-verify|/compliance-sdk|aegis\.min\.js|galileotelemetry|googletagmanager\.com|doubleclick\.net|google-analytics\.com|googlesyndication\.com|facebook\.net|tiktok\.com)"
             ),
             self._handle_route,
         )
@@ -556,6 +558,7 @@ class MidasbuyBrowserEngine:
                 pass
 
             stage = "wait_entry_trigger"
+            logger.info("Stage=%s via route=%s", stage, route_name)
             await page.wait_for_selector(
                 self.PLAYER_ENTRY_TRIGGER,
                 state="visible",
@@ -563,9 +566,11 @@ class MidasbuyBrowserEngine:
             )
 
             stage = "click_entry_trigger"
+            logger.info("Stage=%s via route=%s", stage, route_name)
             await self._click_entry_with_overlay_retry(page)
 
             stage = "wait_iframe_input"
+            logger.info("Stage=%s via route=%s", stage, route_name)
             sdk_frame = page.frame_locator(self.SDK_IFRAME_SELECTOR)
             id_input = sdk_frame.locator(self.SDK_INPUT_SELECTOR).first
             await id_input.wait_for(
@@ -576,10 +581,12 @@ class MidasbuyBrowserEngine:
             await id_input.type(player_id, delay=25)
 
             stage = "click_ok"
+            logger.info("Stage=%s via route=%s", stage, route_name)
             ok_button = sdk_frame.get_by_text("OK", exact=True).first
             await ok_button.click()
 
             stage = "wait_dom_result"
+            logger.info("Stage=%s via route=%s", stage, route_name)
             nickname_task = asyncio.create_task(
                 page.wait_for_selector(
                     self.NICKNAME_SELECTOR,
@@ -673,5 +680,11 @@ class MidasbuyBrowserEngine:
             await self._capture_debug_screenshot(page, stage)
             raise
         finally:
-            await page.close()
-            await context.close()
+            try:
+                await page.close()
+            except Exception:
+                pass
+            try:
+                await context.close()
+            except Exception:
+                pass

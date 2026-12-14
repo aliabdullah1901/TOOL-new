@@ -4,7 +4,7 @@ set -u
 WARP_DIR="/app/data/warp"
 mkdir -p "$WARP_DIR" /app/data/debug
 
-if [ "$(echo "${WARP_ENABLED:-true}" | tr '[:upper:]' '[:lower:]')" = "true" ]; then
+if [ "$(echo "${WARP_ENABLED:-false}" | tr '[:upper:]' '[:lower:]')" = "true" ]; then
     echo "[startup] Initializing Cloudflare WARP userspace proxy (wgcf + wireproxy)..."
     if [ ! -f "$WARP_DIR/wireproxy.conf" ]; then
         if (cd "$WARP_DIR" && wgcf register --accept-tos && wgcf generate); then
@@ -56,7 +56,7 @@ PY
     fi
 fi
 
-if [ "$(echo "${HEADLESS:-false}" | tr '[:upper:]' '[:lower:]')" = "false" ]; then
+if [ "$(echo "${HEADLESS:-true}" | tr '[:upper:]' '[:lower:]')" = "false" ]; then
     rm -f /tmp/.X99-lock /tmp/.X11-unix/X99
     Xvfb :99 -screen 0 1366x768x24 -nolisten tcp -ac >/app/data/xvfb.log 2>&1 &
     export DISPLAY=:99

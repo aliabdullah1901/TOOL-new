@@ -28,7 +28,7 @@ class Settings(BaseSettings):
     PROXY_SERVER: Optional[str] = None
     PROXY_USERNAME: Optional[str] = None
     PROXY_PASSWORD: Optional[str] = None
-    WARP_ENABLED: bool = True
+    WARP_ENABLED: bool = False
     WARP_PROXY_URL: str = "http://127.0.0.1:40000"
 
     USER_AGENT: str = (
