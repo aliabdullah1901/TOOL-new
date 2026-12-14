@@ -4,11 +4,15 @@ import json
 import logging
 from pathlib import Path
 import re
-from typing import Optional
+import time
+from typing import Any, Optional
+from urllib.parse import unquote, urlparse
+import urllib.request
 
 from playwright.async_api import (
     Browser,
     BrowserContext,
+    Error as PlaywrightError,
     Page,
     Playwright,
     Route,
@@ -24,6 +28,10 @@ logger = logging.getLogger(__name__)
 
 class LookupFailedError(Exception):
     """Raised when player verification fails cleanly with an actionable reason."""
+
+    def __init__(self, message: str, *, retryable: bool = False) -> None:
+        super().__init__(message)
+        self.retryable = retryable
 
 
 class MidasbuyBrowserEngine:
@@ -59,6 +67,7 @@ class MidasbuyBrowserEngine:
         self._browser: Optional[Browser] = None
         self._semaphore = asyncio.Semaphore(settings.MAX_CONCURRENT_CONTEXTS)
         self._storage_lock = asyncio.Lock()
+        self._warp_cache: tuple[float, bool] = (0.0, False)
 
     async def start(self) -> None:
         """Launch Chromium once during FastAPI lifespan startup."""
@@ -122,27 +131,90 @@ class MidasbuyBrowserEngine:
                 logger.warning("Corrupted storage state file detected; starting fresh.")
         return None
 
-    async def _create_stealth_context(self) -> BrowserContext:
+    @staticmethod
+    def _parse_proxy(
+        server: Optional[str],
+        username: Optional[str] = None,
+        password: Optional[str] = None,
+    ) -> Optional[dict[str, str]]:
+        if not server or not server.strip():
+            return None
+        raw = server.strip()
+        parsed = urlparse(raw)
+        if parsed.scheme and parsed.hostname:
+            port_part = f":{parsed.port}" if parsed.port else ""
+            cfg: dict[str, str] = {"server": f"{parsed.scheme}://{parsed.hostname}{port_part}"}
+            user = username or (unquote(parsed.username) if parsed.username else None)
+            pwd = password or (unquote(parsed.password) if parsed.password else None)
+            if user and pwd:
+                cfg["username"] = user
+                cfg["password"] = pwd
+            return cfg
+        cfg = {"server": raw}
+        if username and password:
+            cfg["username"] = username
+            cfg["password"] = password
+        return cfg
+
+    def _probe_warp_sync(self) -> bool:
+        if not self.settings.WARP_ENABLED or not self.settings.WARP_PROXY_URL:
+            return False
+        try:
+            proxy_handler = urllib.request.ProxyHandler(
+                {
+                    "http": self.settings.WARP_PROXY_URL,
+                    "https": self.settings.WARP_PROXY_URL,
+                }
+            )
+            opener = urllib.request.build_opener(proxy_handler)
+            req = urllib.request.Request(
+                "https://cloudflare.com/cdn-cgi/trace",
+                headers={"User-Agent": self.settings.USER_AGENT},
+            )
+            with opener.open(req, timeout=3.5) as resp:
+                body = resp.read().decode("utf-8", errors="ignore")
+                return resp.status == 200 and ("warp=on" in body or "warp=plus" in body)
+        except Exception as exc:
+            logger.debug("Cloudflare WARP probe unavailable: %s", exc)
+            return False
+
+    async def _is_warp_ready(self) -> bool:
+        now = time.monotonic()
+        cached_at, cached_ok = self._warp_cache
+        ttl = 60.0 if cached_ok else 20.0
+        if now - cached_at < ttl:
+            return cached_ok
+        ok = await asyncio.to_thread(self._probe_warp_sync)
+        self._warp_cache = (now, ok)
+        return ok
+
+    async def _create_stealth_context(
+        self, proxy_config: Optional[dict[str, str]] = None
+    ) -> BrowserContext:
         if not self._browser:
             raise RuntimeError("Browser engine is not initialized.")
 
         storage_state = self._load_storage_state_arg()
-        context = await self._browser.new_context(
-            storage_state=storage_state,
-            user_agent=self.settings.USER_AGENT,
-            viewport={
+        context_kwargs: dict[str, Any] = {
+            "storage_state": storage_state,
+            "user_agent": self.settings.USER_AGENT,
+            "viewport": {
                 "width": self.settings.VIEWPORT_WIDTH,
                 "height": self.settings.VIEWPORT_HEIGHT,
             },
-            locale=self.settings.LOCALE,
-            timezone_id=self.settings.TIMEZONE_ID,
-            device_scale_factor=1,
-            has_touch=False,
-            is_mobile=False,
-            extra_http_headers={
+            "locale": self.settings.LOCALE,
+            "timezone_id": self.settings.TIMEZONE_ID,
+            "device_scale_factor": 1,
+            "has_touch": False,
+            "is_mobile": False,
+            "extra_http_headers": {
                 "Accept-Language": "en-PK,en-US;q=0.9,en;q=0.8",
             },
-        )
+        }
+        if proxy_config:
+            context_kwargs["proxy"] = proxy_config
+
+        context = await self._browser.new_context(**context_kwargs)
 
         await context.add_init_script(
             """
@@ -280,140 +352,206 @@ class MidasbuyBrowserEngine:
 
     async def lookup_player_nickname(self, player_id: str) -> str:
         """
-        Execute the live Midasbuy user flow:
-        1. Navigate to target URL and wait for player entry trigger
-        2. Dismiss promo/cookie overlays if shown, then click Enter Player ID
-        3. Locate visible input inside common-sdk?id=playerid_enter iframe
-        4. Fill player_id and click OK
-        5. Dynamically race MidasbuyUI-name_ DOM appearance vs invalid ID error
-        6. Persist cookies & localStorage
+        Execute live Midasbuy lookup with automatic proxy failover:
+        1. Primary configured proxy (PROXY_SERVER) if set
+        2. Built-in Cloudflare WARP userspace proxy (WARP_PROXY_URL) if ready
+        3. Direct connection fallback
         """
+        routes: list[tuple[str, Optional[dict[str, str]]]] = []
+        primary_proxy = self._parse_proxy(
+            self.settings.PROXY_SERVER,
+            self.settings.PROXY_USERNAME,
+            self.settings.PROXY_PASSWORD,
+        )
+        if primary_proxy:
+            routes.append(("primary_proxy", primary_proxy))
+
+        warp_proxy = self._parse_proxy(self.settings.WARP_PROXY_URL)
+        if self.settings.WARP_ENABLED and warp_proxy and await self._is_warp_ready():
+            routes.append(("cloudflare_warp", warp_proxy))
+
+        routes.append(("direct", None))
+
         async with self._semaphore:
-            context = await self._create_stealth_context()
-            page = await context.new_page()
-            page.set_default_timeout(self.settings.SELECTOR_TIMEOUT_MS)
-            page.set_default_navigation_timeout(self.settings.NAVIGATION_TIMEOUT_MS)
-
-            await stealth_async(
-                page,
-                config=StealthConfig(navigator_languages=False),
-            )
-            await page.route("**/*", self._handle_route)
-
-            stage = "navigate"
-            try:
-                logger.info("Navigating to Midasbuy portal for player_id=%s", player_id)
-                await page.goto(
-                    self.settings.TARGET_URL,
-                    wait_until="commit",
-                    timeout=self.settings.NAVIGATION_TIMEOUT_MS,
-                )
-
+            last_error: Optional[LookupFailedError] = None
+            for idx, (route_name, proxy_cfg) in enumerate(routes):
                 try:
-                    initial_title = await page.title()
-                    if "access restricted" in initial_title.lower():
-                        stage = "access_restricted"
-                        raise LookupFailedError(
-                            "Midasbuy returned 'Access Restricted' for this server IP."
-                        )
-                except LookupFailedError:
-                    raise
-                except Exception:
-                    pass
+                    return await self._lookup_with_route(player_id, route_name, proxy_cfg)
+                except LookupFailedError as exc:
+                    last_error = exc
+                    if not exc.retryable or idx == len(routes) - 1:
+                        raise
+                    next_route = routes[idx + 1][0]
+                    logger.warning(
+                        "Route '%s' failed (%s); shifting automatically to '%s'.",
+                        route_name,
+                        exc,
+                        next_route,
+                    )
+            if last_error:
+                raise last_error
+            raise LookupFailedError("All lookup routes exhausted.")
 
-                stage = "wait_entry_trigger"
-                await page.wait_for_selector(
-                    self.PLAYER_ENTRY_TRIGGER,
-                    state="visible",
-                    timeout=self.settings.NAVIGATION_TIMEOUT_MS,
-                )
+    async def _lookup_with_route(
+        self,
+        player_id: str,
+        route_name: str,
+        proxy_config: Optional[dict[str, str]],
+    ) -> str:
+        context = await self._create_stealth_context(proxy_config=proxy_config)
+        page = await context.new_page()
+        page.set_default_timeout(self.settings.SELECTOR_TIMEOUT_MS)
+        page.set_default_navigation_timeout(self.settings.NAVIGATION_TIMEOUT_MS)
 
-                stage = "click_entry_trigger"
-                await self._click_entry_with_overlay_retry(page)
+        await stealth_async(
+            page,
+            config=StealthConfig(navigator_languages=False),
+        )
+        await page.route("**/*", self._handle_route)
 
-                stage = "wait_iframe_input"
-                sdk_frame = page.frame_locator(self.SDK_IFRAME_SELECTOR)
-                id_input = sdk_frame.locator(self.SDK_INPUT_SELECTOR).first
-                await id_input.wait_for(
+        stage = "navigate"
+        try:
+            logger.info(
+                "Navigating to Midasbuy portal for player_id=%s via route=%s",
+                player_id,
+                route_name,
+            )
+            await page.goto(
+                self.settings.TARGET_URL,
+                wait_until="commit",
+                timeout=self.settings.NAVIGATION_TIMEOUT_MS,
+            )
+
+            try:
+                initial_title = await page.title()
+                if "access restricted" in initial_title.lower():
+                    stage = "access_restricted"
+                    raise LookupFailedError(
+                        f"Midasbuy returned 'Access Restricted' via {route_name}.",
+                        retryable=True,
+                    )
+            except LookupFailedError:
+                raise
+            except Exception:
+                pass
+
+            stage = "wait_entry_trigger"
+            await page.wait_for_selector(
+                self.PLAYER_ENTRY_TRIGGER,
+                state="visible",
+                timeout=self.settings.NAVIGATION_TIMEOUT_MS,
+            )
+
+            stage = "click_entry_trigger"
+            await self._click_entry_with_overlay_retry(page)
+
+            stage = "wait_iframe_input"
+            sdk_frame = page.frame_locator(self.SDK_IFRAME_SELECTOR)
+            id_input = sdk_frame.locator(self.SDK_INPUT_SELECTOR).first
+            await id_input.wait_for(
+                state="visible",
+                timeout=self.settings.SELECTOR_TIMEOUT_MS,
+            )
+            await id_input.fill("")
+            await id_input.type(player_id, delay=25)
+
+            stage = "click_ok"
+            ok_button = sdk_frame.get_by_text("OK", exact=True).first
+            await ok_button.click()
+
+            stage = "wait_dom_result"
+            nickname_task = asyncio.create_task(
+                page.wait_for_selector(
+                    self.NICKNAME_SELECTOR,
                     state="visible",
                     timeout=self.settings.SELECTOR_TIMEOUT_MS,
                 )
-                await id_input.fill("")
-                await id_input.type(player_id, delay=25)
-
-                stage = "click_ok"
-                ok_button = sdk_frame.get_by_text("OK", exact=True).first
-                await ok_button.click()
-
-                stage = "wait_dom_result"
-                nickname_task = asyncio.create_task(
-                    page.wait_for_selector(
-                        self.NICKNAME_SELECTOR,
-                        state="visible",
-                        timeout=self.settings.SELECTOR_TIMEOUT_MS,
-                    )
+            )
+            error_locator = sdk_frame.locator(
+                "text=/Invalid Game ID|Invalid|failed|error|567/i"
+            ).first
+            error_task = asyncio.create_task(
+                error_locator.wait_for(
+                    state="visible",
+                    timeout=self.settings.SELECTOR_TIMEOUT_MS,
                 )
-                error_locator = sdk_frame.locator(
-                    "text=/Invalid Game ID|Invalid|failed|error|567/i"
-                ).first
-                error_task = asyncio.create_task(
-                    error_locator.wait_for(
-                        state="visible",
-                        timeout=self.settings.SELECTOR_TIMEOUT_MS,
-                    )
-                )
+            )
 
-                done, pending = await asyncio.wait(
-                    {nickname_task, error_task},
-                    return_when=asyncio.FIRST_COMPLETED,
-                )
-                for task in pending:
-                    task.cancel()
+            done, pending = await asyncio.wait(
+                {nickname_task, error_task},
+                return_when=asyncio.FIRST_COMPLETED,
+            )
+            for task in pending:
+                task.cancel()
 
-                completed = next(iter(done))
-                if completed is error_task:
-                    completed.result()
-                    stage = "sdk_error_response"
-                    err_text = (await error_locator.inner_text()).strip()
-                    raise LookupFailedError(err_text or "Invalid Game ID")
-
+            completed = next(iter(done))
+            if completed is error_task:
                 completed.result()
-                nickname = (
-                    await page.locator(self.NICKNAME_SELECTOR).first.inner_text()
-                ).strip()
+                stage = "sdk_error_response"
+                err_text = (await error_locator.inner_text()).strip()
+                raise LookupFailedError(err_text or "Invalid Game ID", retryable=False)
 
-                if not nickname:
-                    stage = "empty_nickname"
-                    raise LookupFailedError(
-                        "Nickname element rendered empty after confirmation."
-                    )
+            completed.result()
+            nickname = (
+                await page.locator(self.NICKNAME_SELECTOR).first.inner_text()
+            ).strip()
 
-                await self._persist_storage_state(context)
-                return nickname
-
-            except LookupFailedError:
-                await self._capture_debug_screenshot(page, stage)
-                raise
-            except PlaywrightTimeoutError as exc:
-                await self._capture_debug_screenshot(page, stage)
-                page_title = ""
-                try:
-                    page_title = await page.title()
-                except Exception:
-                    pass
-                logger.warning(
-                    "Timeout at stage=%s title=%r url=%s",
-                    stage,
-                    page_title,
-                    page.url,
-                )
+            if not nickname:
+                stage = "empty_nickname"
                 raise LookupFailedError(
-                    f"Timed out at stage '{stage}' waiting for Midasbuy DOM response"
-                    + (f" (page: {page_title})" if page_title else ".")
-                ) from exc
+                    "Nickname element rendered empty after confirmation.",
+                    retryable=False,
+                )
+
+            await self._persist_storage_state(context)
+            return nickname
+
+        except LookupFailedError:
+            await self._capture_debug_screenshot(page, stage)
+            raise
+        except PlaywrightTimeoutError as exc:
+            await self._capture_debug_screenshot(page, stage)
+            page_title = ""
+            try:
+                page_title = await page.title()
             except Exception:
-                await self._capture_debug_screenshot(page, stage)
-                raise
-            finally:
-                await page.close()
-                await context.close()
+                pass
+            logger.warning(
+                "Timeout on route=%s stage=%s title=%r url=%s",
+                route_name,
+                stage,
+                page_title,
+                page.url,
+            )
+            is_retryable = stage in ("navigate", "wait_entry_trigger")
+            raise LookupFailedError(
+                f"Timed out at stage '{stage}' via {route_name}"
+                + (f" (page: {page_title})" if page_title else "."),
+                retryable=is_retryable,
+            ) from exc
+        except PlaywrightError as exc:
+            await self._capture_debug_screenshot(page, stage)
+            err_msg = str(exc)
+            is_network_err = any(
+                token in err_msg
+                for token in (
+                    "ERR_PROXY",
+                    "ERR_TUNNEL",
+                    "ERR_CONNECTION",
+                    "ERR_TIMED_OUT",
+                    "ERR_NAME_NOT_RESOLVED",
+                    "ERR_SOCKS",
+                )
+            )
+            if is_network_err:
+                raise LookupFailedError(
+                    f"Network/proxy error via {route_name}: {err_msg.splitlines()[0]}",
+                    retryable=True,
+                ) from exc
+            raise
+        except Exception:
+            await self._capture_debug_screenshot(page, stage)
+            raise
+        finally:
+            await page.close()
+            await context.close()

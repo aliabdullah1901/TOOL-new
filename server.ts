@@ -132,6 +132,25 @@ async function captureDebugScreenshot(page: any, stage: string): Promise<void> {
   }
 }
 
+function parseProxyEnv(): {server: string; username?: string; password?: string} | undefined {
+  const raw = process.env.PROXY_SERVER?.trim();
+  if (!raw) return undefined;
+  try {
+    const u = new URL(raw);
+    const port = u.port ? `:${u.port}` : '';
+    const cfg: {server: string; username?: string; password?: string} = {
+      server: `${u.protocol}//${u.hostname}${port}`,
+    };
+    if (u.username && u.password) {
+      cfg.username = decodeURIComponent(u.username);
+      cfg.password = decodeURIComponent(u.password);
+    }
+    return cfg;
+  } catch {
+    return {server: raw};
+  }
+}
+
 async function lookupLiveMidasbuy(
   playerId: string
 ): Promise<{httpStatus: number; payload: {status: 'success'; nickname: string} | {status: 'error'; message: string}}> {
@@ -153,9 +172,11 @@ async function lookupLiveMidasbuy(
   try {
     const browser = await getBrowser();
     const storageState = await loadStorageState();
+    const proxy = parseProxyEnv();
 
     context = await browser.newContext({
       storageState,
+      ...(proxy ? {proxy} : {}),
       userAgent:
         'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36',
       locale: 'en-PK',

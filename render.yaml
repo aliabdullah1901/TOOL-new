@@ -12,3 +12,9 @@ services:
         value: "false"
       - key: MAX_CONCURRENT_CONTEXTS
         value: "1"
+      - key: WARP_ENABLED
+        value: "true"
+      - key: WARP_PROXY_URL
+        value: "http://127.0.0.1:40000"
+      - key: PROXY_SERVER
+        sync: false

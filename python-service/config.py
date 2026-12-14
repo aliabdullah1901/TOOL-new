@@ -21,9 +21,14 @@ class Settings(BaseSettings):
 
     TARGET_URL: str = "https://www.midasbuy.com/midasbuy/pk/buy/pubgm"
 
-    # Browser & Stealth Configuration
+    # Browser, Proxy, Cloudflare WARP Fallback & Stealth Configuration
     HEADLESS: bool = False
     CHROMIUM_CHANNEL: Optional[str] = None
+    PROXY_SERVER: Optional[str] = None
+    PROXY_USERNAME: Optional[str] = None
+    PROXY_PASSWORD: Optional[str] = None
+    WARP_ENABLED: bool = True
+    WARP_PROXY_URL: str = "http://127.0.0.1:40000"
 
     USER_AGENT: str = (
         "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
