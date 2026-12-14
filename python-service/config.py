@@ -22,7 +22,8 @@ class Settings(BaseSettings):
     TARGET_URL: str = "https://www.midasbuy.com/midasbuy/pk/buy/pubgm"
 
     # Browser, Proxy, Cloudflare WARP Fallback & Stealth Configuration
-    HEADLESS: bool = False
+    HEADLESS: bool = True
+    USE_LEGACY_STEALTH_PLUGIN: bool = False
     CHROMIUM_CHANNEL: Optional[str] = None
     PROXY_SERVER: Optional[str] = None
     PROXY_USERNAME: Optional[str] = None

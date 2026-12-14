@@ -92,9 +92,8 @@ class MidasbuyBrowserEngine:
             "--disable-dev-shm-usage",
             "--disable-infobars",
             "--disable-gpu",
-            "--disable-extensions",
-            "--disable-background-networking",
-            "--disable-features=IsolateOrigins,site-per-process",
+            "--disable-quic",
+            "--force-webrtc-ip-handling-policy=disable_non_proxied_udp",
             f"--window-size={self.settings.VIEWPORT_WIDTH},{self.settings.VIEWPORT_HEIGHT}",
         ]
 
@@ -150,9 +149,11 @@ class MidasbuyBrowserEngine:
         username: Optional[str] = None,
         password: Optional[str] = None,
     ) -> Optional[dict[str, str]]:
-        if not server or not server.strip():
+        if not server:
             return None
-        raw = server.strip()
+        raw = server.strip().strip('"').strip("'").strip()
+        if not raw:
+            return None
         parsed = urlparse(raw)
         if parsed.scheme and parsed.hostname:
             port_part = f":{parsed.port}" if parsed.port else ""
@@ -234,7 +235,6 @@ class MidasbuyBrowserEngine:
             Object.defineProperty(navigator, 'webdriver', { get: () => undefined });
             Object.defineProperty(navigator, 'languages', { get: () => ['en-PK', 'en-US', 'en'] });
             Object.defineProperty(navigator, 'hardwareConcurrency', { get: () => 8 });
-            Object.defineProperty(navigator, 'deviceMemory', { get: () => 8 });
             """
         )
 
@@ -317,14 +317,7 @@ class MidasbuyBrowserEngine:
         await entry_locator.click(timeout=self.settings.SELECTOR_TIMEOUT_MS)
 
     async def _handle_route(self, route: Route) -> None:
-        url = route.request.url.lower()
-        if any(domain in url for domain in self.BLOCKED_TRACKER_DOMAINS):
-            await route.abort()
-            return
-        if route.request.resource_type == "media":
-            await route.abort()
-            return
-        await route.continue_()
+        await route.abort()
 
     async def _capture_debug_screenshot(self, page: Page, stage: str) -> Optional[Path]:
         """Save a timestamped debug PNG plus latest_error.png on any lookup failure."""
@@ -417,11 +410,12 @@ class MidasbuyBrowserEngine:
         page.set_default_timeout(self.settings.SELECTOR_TIMEOUT_MS)
         page.set_default_navigation_timeout(self.settings.NAVIGATION_TIMEOUT_MS)
 
-        await stealth_async(
-            page,
-            config=StealthConfig(navigator_languages=False),
-        )
-        await page.route("**/*", self._handle_route)
+        if self.settings.USE_LEGACY_STEALTH_PLUGIN:
+            await stealth_async(
+                page,
+                config=StealthConfig(navigator_languages=False),
+            )
+        await page.route("**/*.{mp4,webm}", self._handle_route)
 
         stage = "navigate"
         try:

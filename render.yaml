@@ -9,7 +9,7 @@ services:
     healthCheckPath: /health
     envVars:
       - key: HEADLESS
-        value: "false"
+        value: "true"
       - key: MAX_CONCURRENT_CONTEXTS
         value: "1"
       - key: WARP_ENABLED
