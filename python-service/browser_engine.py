@@ -93,6 +93,9 @@ class MidasbuyBrowserEngine:
             "--disable-gpu",
             "--disable-quic",
             "--force-webrtc-ip-handling-policy=disable_non_proxied_udp",
+            "--renderer-process-limit=1",
+            "--disable-features=IsolateOrigins,site-per-process",
+            "--js-flags=--max-old-space-size=192",
             f"--window-size={self.settings.VIEWPORT_WIDTH},{self.settings.VIEWPORT_HEIGHT}",
         ]
 
@@ -359,12 +362,43 @@ class MidasbuyBrowserEngine:
             if not closed_any:
                 break
 
+    async def _hide_stubborn_promo_overlays(self, page: Page) -> None:
+        """Fallback: remove known Midasbuy promotional overlays if close buttons failed to dismiss them."""
+        try:
+            await page.evaluate(
+                """
+                () => {
+                    const promoSelectors = [
+                        '.activity-iframe-wrapper.pagedoo-pc.open',
+                        '[class*="MidasbuyUI-overlay_"]',
+                        '[class*="MidasbuyUI-pop_bg_"]',
+                        '[data-component-id="pat_face_pop"]',
+                        '[data-component-id="cookie"]',
+                    ];
+                    for (const sel of promoSelectors) {
+                        for (const el of document.querySelectorAll(sel)) {
+                            el.style.setProperty('display', 'none', 'important');
+                            el.style.setProperty('pointer-events', 'none', 'important');
+                        }
+                    }
+                }
+                """
+            )
+        except Exception:
+            pass
+
     async def _click_entry_with_overlay_retry(self, page: Page) -> None:
         """Click Player ID entry trigger, dismissing late-mounting promo overlays between retries."""
         entry_locator = page.locator(self.PLAYER_ENTRY_TRIGGER).first
         last_exc: Optional[Exception] = None
         for attempt in range(8):
             await self._dismiss_overlays(page)
+            if attempt >= 2:
+                try:
+                    await page.keyboard.press("Escape")
+                except Exception:
+                    pass
+                await self._hide_stubborn_promo_overlays(page)
             try:
                 await entry_locator.click(timeout=2500)
                 return
@@ -374,7 +408,7 @@ class MidasbuyBrowserEngine:
                     "Entry trigger click intercepted or delayed (attempt %d/8); retrying overlay dismissal.",
                     attempt + 1,
                 )
-                await asyncio.sleep(0.4)
+                await asyncio.sleep(0.35)
         if last_exc:
             raise last_exc
         await entry_locator.click(timeout=self.settings.SELECTOR_TIMEOUT_MS)
@@ -437,7 +471,7 @@ class MidasbuyBrowserEngine:
             routes.append(("primary_proxy", primary_proxy))
 
         warp_proxy = self._parse_proxy(self.settings.WARP_PROXY_URL)
-        if self.settings.WARP_ENABLED and warp_proxy and await self._is_warp_ready():
+        if self.settings.WARP_ENABLED and warp_proxy:
             routes.append(("cloudflare_warp", warp_proxy))
 
         routes.append(("direct", None))
@@ -445,6 +479,9 @@ class MidasbuyBrowserEngine:
         async with self._semaphore:
             last_error: Optional[LookupFailedError] = None
             for idx, (route_name, proxy_cfg) in enumerate(routes):
+                if route_name == "cloudflare_warp" and not await self._is_warp_ready():
+                    logger.info("Skipping 'cloudflare_warp' fallback (not connected).")
+                    continue
                 try:
                     return await self._lookup_with_route(player_id, route_name, proxy_cfg)
                 except LookupFailedError as exc:
@@ -480,7 +517,17 @@ class MidasbuyBrowserEngine:
                 page,
                 config=StealthConfig(navigator_languages=False),
             )
-        await page.route("**/*.{mp4,webm}", self._handle_route)
+        await page.route("**/act/pagedoo/**", self._handle_route)
+        await page.route(
+            "**/*.{png,jpg,jpeg,gif,webp,woff,woff2,ttf,mp4,webm}",
+            self._handle_route,
+        )
+        await page.route(
+            re.compile(
+                r"googletagmanager\.com|doubleclick\.net|google-analytics\.com|googlesyndication\.com|facebook\.net|tiktok\.com"
+            ),
+            self._handle_route,
+        )
 
         stage = "navigate"
         try:

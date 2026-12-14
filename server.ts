@@ -48,6 +48,8 @@ async function getBrowser() {
         '--disable-dev-shm-usage',
         '--disable-infobars',
         '--disable-gpu',
+        '--renderer-process-limit=1',
+        '--disable-features=IsolateOrigins,site-per-process',
         '--window-size=1366,768',
       ],
     };
@@ -196,7 +198,11 @@ async function lookupLiveMidasbuy(
     });
 
     page = await context.newPage();
-    await page.route('**/*.{mp4,webm}', (route: any) => route.abort());
+    await page.route('**/act/pagedoo/**', (route: any) => route.abort());
+    await page.route(
+      '**/*.{png,jpg,jpeg,gif,webp,woff,woff2,ttf,mp4,webm}',
+      (route: any) => route.abort()
+    );
 
     stage = 'navigate';
     await page.goto(TARGET_URL, {
@@ -271,13 +277,33 @@ async function lookupLiveMidasbuy(
     let lastClickErr: unknown = null;
     for (let attempt = 0; attempt < 8; attempt++) {
       await dismissOverlays();
+      if (attempt >= 2) {
+        await page.keyboard.press('Escape').catch(() => {});
+        await page
+          .evaluate(() => {
+            const promoSelectors = [
+              '.activity-iframe-wrapper.pagedoo-pc.open',
+              '[class*="MidasbuyUI-overlay_"]',
+              '[class*="MidasbuyUI-pop_bg_"]',
+              '[data-component-id="pat_face_pop"]',
+              '[data-component-id="cookie"]',
+            ];
+            for (const sel of promoSelectors) {
+              for (const el of document.querySelectorAll(sel)) {
+                (el as HTMLElement).style.setProperty('display', 'none', 'important');
+                (el as HTMLElement).style.setProperty('pointer-events', 'none', 'important');
+              }
+            }
+          })
+          .catch(() => {});
+      }
       try {
         await entryTrigger.click({timeout: 2500});
         clicked = true;
         break;
       } catch (err) {
         lastClickErr = err;
-        await page.waitForTimeout(400);
+        await page.waitForTimeout(350);
       }
     }
     if (!clicked) {
