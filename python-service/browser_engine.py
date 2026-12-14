@@ -67,10 +67,23 @@ class MidasbuyBrowserEngine:
         self._browser: Optional[Browser] = None
         self._semaphore = asyncio.Semaphore(settings.MAX_CONCURRENT_CONTEXTS)
         self._storage_lock = asyncio.Lock()
+        self._start_lock = asyncio.Lock()
         self._warp_cache: tuple[float, bool] = (0.0, False)
 
+    async def ensure_started(self) -> None:
+        """Idempotently launch Chromium once without blocking FastAPI port binding."""
+        if self._browser and self._browser.is_connected():
+            return
+        async with self._start_lock:
+            if self._browser and self._browser.is_connected():
+                return
+            await self.start()
+
     async def start(self) -> None:
-        """Launch Chromium once during FastAPI lifespan startup."""
+        """Launch Chromium browser engine."""
+        if self._browser and self._browser.is_connected():
+            return
+
         self._playwright = await async_playwright().start()
 
         launch_args = [
@@ -357,6 +370,7 @@ class MidasbuyBrowserEngine:
         2. Built-in Cloudflare WARP userspace proxy (WARP_PROXY_URL) if ready
         3. Direct connection fallback
         """
+        await self.ensure_started()
         routes: list[tuple[str, Optional[dict[str, str]]]] = []
         primary_proxy = self._parse_proxy(
             self.settings.PROXY_SERVER,

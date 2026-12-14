@@ -51,13 +51,19 @@ PY
 
     if [ -f "$WARP_DIR/wireproxy.conf" ]; then
         wireproxy -c "$WARP_DIR/wireproxy.conf" >/app/data/warp/wireproxy.log 2>&1 &
-        sleep 2
+        sleep 1
         echo "[startup] wireproxy started on 127.0.0.1:40000 (HTTP) / 127.0.0.1:40001 (SOCKS5)."
     fi
 fi
 
 if [ "$(echo "${HEADLESS:-false}" | tr '[:upper:]' '[:lower:]')" = "false" ]; then
-    exec xvfb-run -a --server-args="-screen 0 1366x768x24" uvicorn main:app --host 0.0.0.0 --port "${PORT:-8000}" --workers 1
-else
-    exec uvicorn main:app --host 0.0.0.0 --port "${PORT:-8000}" --workers 1
+    rm -f /tmp/.X99-lock /tmp/.X11-unix/X99
+    Xvfb :99 -screen 0 1366x768x24 -nolisten tcp -ac >/app/data/xvfb.log 2>&1 &
+    export DISPLAY=:99
+    sleep 1
+    echo "[startup] Xvfb started directly on DISPLAY=:99."
 fi
+
+PORT_TO_BIND="${PORT:-8000}"
+echo "[startup] Launching uvicorn on 0.0.0.0:${PORT_TO_BIND}..."
+exec uvicorn main:app --host 0.0.0.0 --port "${PORT_TO_BIND}" --workers 1

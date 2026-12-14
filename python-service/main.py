@@ -1,3 +1,4 @@
+import asyncio
 import logging
 from contextlib import asynccontextmanager
 from pathlib import Path
@@ -28,12 +29,21 @@ logger = logging.getLogger("midasbuy-api")
 browser_engine = MidasbuyBrowserEngine(settings)
 
 
+async def _warmup_browser() -> None:
+    try:
+        await browser_engine.ensure_started()
+    except Exception:
+        logger.exception("Background browser warmup failed; will retry on first request.")
+
+
 @asynccontextmanager
 async def lifespan(_: FastAPI):
-    await browser_engine.start()
+    warmup_task = asyncio.create_task(_warmup_browser())
     try:
         yield
     finally:
+        if not warmup_task.done():
+            warmup_task.cancel()
         await browser_engine.stop()
 
 
